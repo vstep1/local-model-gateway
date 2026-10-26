@@ -332,11 +332,12 @@ export class GpuCoordinator {
   }
 
   async proxyEmbeddings(body: Record<string, unknown>, model: string, source: JobSource,
-    priority: PriorityTier, maxQueueWaitMs?: number, signal?: AbortSignal): Promise<Response> {
+    priority: PriorityTier, maxQueueWaitMs?: number, signal?: AbortSignal,
+    avoidRuntimeSwitch = false): Promise<Response> {
     const mapping = this.listEmbeddingModels().find((item) => item.alias === model);
     if (!mapping) return makeProxyError(404, `No managed embeddings model configured: ${model}`);
     return this.proxyRuntime('/embeddings', body, mapping.runtimeAlias, source, priority,
-      maxQueueWaitMs, signal, mapping.upstreamModel, model);
+      maxQueueWaitMs, signal, mapping.upstreamModel, model, avoidRuntimeSwitch);
   }
 
   listModels(): string[] {
@@ -650,12 +651,13 @@ export class GpuCoordinator {
     signal?: AbortSignal,
     upstreamModel?: string,
     requestedModel = model,
+    avoidRuntimeSwitch = false,
   ): Promise<Response> {
     let lease: GpuLease;
     try {
       lease = await this.acquire('runtime', {
         maxQueueWaitMs,
-        metadata: { endpoint: `/v1${path}`, requestedModel },
+        metadata: { endpoint: `/v1${path}`, requestedModel, avoidRuntimeSwitch },
         model,
         priority,
         signal,
@@ -814,7 +816,8 @@ export class GpuCoordinator {
     try {
       if (item.kind === 'runtime') {
         this.updateTelemetry(item.id, { phase: 'loading_model' });
-        const runtime = await this.ensureRuntimeReady(item.model, pending.controller.signal);
+        const avoidRuntimeSwitch = JSON.parse(item.metadataJson).avoidRuntimeSwitch === true;
+        const runtime = await this.ensureRuntimeReady(item.model, pending.controller.signal, avoidRuntimeSwitch);
         if (pending.controller.signal.aborted) {
           this.finishWorkItem(item.id, 'cancelled', 'Client cancelled request');
           this.scheduleIdleUnload(runtime);
@@ -879,7 +882,7 @@ export class GpuCoordinator {
     }
   }
 
-  private async ensureRuntimeReady(model: string, signal?: AbortSignal): Promise<RuntimeState> {
+  private async ensureRuntimeReady(model: string, signal?: AbortSignal, avoidRuntimeSwitch = false): Promise<RuntimeState> {
     const runtime = this.getRuntime(model);
     this.clearIdleTimer(runtime);
 
@@ -891,7 +894,7 @@ export class GpuCoordinator {
     }
 
     if (await this.isHealthy(runtime.config)) {
-      await this.unloadLoadedRuntime(runtime.config.alias);
+      await this.unloadLoadedRuntime(runtime.config.alias, avoidRuntimeSwitch);
       runtime.state = 'loaded';
       runtime.lastError = null;
       runtime.lastLoadError = null;
@@ -902,7 +905,7 @@ export class GpuCoordinator {
       return runtime;
     }
 
-    await this.unloadLoadedRuntime(runtime.config.alias);
+    await this.unloadLoadedRuntime(runtime.config.alias, avoidRuntimeSwitch);
 
     if (signal?.aborted) {
       throw new GpuAdmissionError('Client cancelled request', 499);
@@ -948,7 +951,7 @@ export class GpuCoordinator {
     }
   }
 
-  private async unloadLoadedRuntime(exceptAlias?: string): Promise<void> {
+  private async unloadLoadedRuntime(exceptAlias?: string, avoidRuntimeSwitch = false): Promise<void> {
     for (const runtime of this.runtimes.values()) {
       if (exceptAlias && runtime.config.alias.toLowerCase() === exceptAlias.toLowerCase()) continue;
       if (runtime.activeRequests > 0) {
@@ -963,6 +966,12 @@ export class GpuCoordinator {
         continue;
       }
 
+      // Check at the stop boundary: foreground work may have changed residency
+      // after this background batch entered the queue. Return it to the caller
+      // instead of leaving pending work that would prevent the idle timer.
+      if (avoidRuntimeSwitch) {
+        throw new GpuAdmissionError(`Background embedding deferred: runtime ${runtime.config.alias} is resident`, 409);
+      }
       await this.stopRuntime(runtime);
     }
   }

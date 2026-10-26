@@ -51,7 +51,7 @@ async function startFakeOpenAiServer(name: string): Promise<{
 }> {
   const requests: FakeRequest[] = [];
   const server = http.createServer((req, res) => {
-    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+    if (req.method !== 'POST' || !['/v1/chat/completions', '/v1/embeddings'].includes(req.url ?? '')) {
       res.writeHead(404).end();
       return;
     }
@@ -72,7 +72,9 @@ async function startFakeOpenAiServer(name: string): Promise<{
       void released.then((text) => {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
-          JSON.stringify({
+          JSON.stringify(req.url === '/v1/embeddings' ? {
+            object: 'list', model: body.model, data: [{ index: 0, embedding: [0.2, 0.8] }],
+          } : {
             choices: [
               {
                 finish_reason: 'stop',
@@ -1272,6 +1274,106 @@ describe('gpu coordinator', () => {
       store.close();
       await qwen.close();
       await minimax.close();
+    }
+  });
+
+  it('defers background embeddings without stopping another healthy resident runtime', async () => {
+    // Include startup health discovery, before the coordinator has adopted it.
+    for (const refreshFirst of [false, true]) {
+      const store = createStore();
+      const { commands, hooks } = createHooks(['other-model']);
+      const coordinator = new GpuCoordinator([
+        runtime('other-model', 'http://127.0.0.1:1/v1'),
+        { ...runtime('embedding-owner', 'http://127.0.0.1:2/v1'),
+          embeddingModels: { encoder: 'encoder-upstream' } },
+      ], store, hooks);
+      try {
+        if (refreshFirst) await coordinator.refreshRuntimeHealth();
+        const response = await coordinator.proxyEmbeddings(
+          { model: 'encoder', input: ['water'] }, 'encoder', 'openai', 0, 1000, undefined, true,
+        );
+        assert.equal(response.status, 409);
+        assert.deepEqual(await response.json(), { error: {
+          code: null, param: null, type: 'api_error',
+          message: 'Background embedding deferred: runtime other-model is resident',
+        } });
+        assert.deepEqual(commands, []);
+        assert.equal(store.countPendingGpuWorkItems(), 0);
+        assert.equal(coordinator.status().active_work.length, 0);
+        assert.equal(coordinator.status().managed_runtimes.find((item) => item.alias === 'embedding-owner')?.state, 'unloaded');
+      } finally {
+        store.close();
+      }
+    }
+  });
+
+  it('rechecks residency after higher-priority foreground work passes a queued embedding batch', async () => {
+    const owner = await startFakeOpenAiServer('owner');
+    const other = await startFakeOpenAiServer('other');
+    const store = createStore();
+    const { commands, hooks } = createHooks();
+    const coordinator = new GpuCoordinator([
+      { ...runtime('embedding-owner', owner.baseUrl), embeddingModels: { encoder: 'encoder-upstream' } },
+      runtime('other-model', other.baseUrl),
+    ], store, hooks);
+    try {
+      const first = coordinator.proxyChatCompletions(
+        { model: 'embedding-owner', messages: [{ role: 'user', content: 'active request' }] },
+        'embedding-owner', 'openai', 2, 1000,
+      );
+      await owner.waitForRequests(1);
+      const background = coordinator.proxyEmbeddings(
+        { model: 'encoder', input: ['water'] }, 'encoder', 'openai', 0, 1000, undefined, true,
+      );
+      const foreground = coordinator.proxyChatCompletions(
+        { model: 'other-model', messages: [{ role: 'user', content: 'interactive request' }] },
+        'other-model', 'openai', 2, 1000,
+      );
+      await waitFor(() => store.listQueuedGpuWorkItems().length === 2);
+      assert.deepEqual(commands, ['embedding-owner:start']);
+      owner.releaseNext();
+      await (await first).json();
+      await other.waitForRequests(1);
+      assert.equal(store.listQueuedGpuWorkItems().length, 1);
+      other.releaseNext();
+      await (await foreground).json();
+      const deferred = await background;
+      assert.equal(deferred.status, 409);
+      assert.match((await deferred.json()).error.message, /^Background embedding deferred:/);
+      assert.deepEqual(commands, ['embedding-owner:start', 'embedding-owner:stop', 'other-model:start']);
+      assert.equal(owner.requests.length, 1);
+      assert.equal(store.countPendingGpuWorkItems(), 0);
+      assert.equal(coordinator.status().managed_runtimes.find((item) => item.alias === 'other-model')?.state, 'loaded');
+    } finally {
+      store.close();
+      await owner.close();
+      await other.close();
+    }
+  });
+
+  it('keeps normal embedding runtime switching when the residency guard is omitted', async () => {
+    const owner = await startFakeOpenAiServer('owner');
+    const store = createStore();
+    const { commands, hooks } = createHooks(['other-model']);
+    const coordinator = new GpuCoordinator([
+      runtime('other-model', 'http://127.0.0.1:1/v1'),
+      { ...runtime('embedding-owner', owner.baseUrl), embeddingModels: { encoder: 'encoder-upstream' } },
+    ], store, hooks);
+    try {
+      const request = coordinator.proxyEmbeddings(
+        { model: 'encoder', input: ['water'] }, 'encoder', 'openai', 2, 1000,
+      );
+      await owner.waitForRequests(1);
+      assert.deepEqual(commands, ['other-model:stop', 'embedding-owner:start']);
+      assert.equal(owner.requests[0].body.model, 'encoder-upstream');
+      owner.releaseNext();
+      const response = await request;
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).data[0].embedding, [0.2, 0.8]);
+      assert.equal(store.countPendingGpuWorkItems(), 0);
+    } finally {
+      store.close();
+      await owner.close();
     }
   });
 

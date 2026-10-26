@@ -45,6 +45,7 @@ const responsesSchema = z
   .passthrough();
 
 const embeddingsSchema = z.object({
+  avoid_runtime_switch: z.boolean().optional(),
   model: z.string().trim().min(1),
   input: z.union([z.string().min(1), z.array(z.string().min(1)).min(1).max(256)]),
   dimensions: z.number().int().positive().optional(),
@@ -380,9 +381,9 @@ export function registerOpenAiRoutes(
     if (!gpuCoordinator?.hasEmbeddingModel(parsed.model)) {
       return makeError(404, `No managed embeddings model configured: ${parsed.model}`);
     }
-    const { priority, max_queue_wait_ms: maxQueueWaitMs, ...body } = parsed;
+    const { priority, max_queue_wait_ms: maxQueueWaitMs, avoid_runtime_switch: avoidRuntimeSwitch, ...body } = parsed;
     return gpuCoordinator.proxyEmbeddings(body, parsed.model, 'openai', asPriority(priority) ?? 2,
-      maxQueueWaitMs ?? settings.maxQueueWaitMs, c.req.raw.signal);
+      maxQueueWaitMs ?? settings.maxQueueWaitMs, c.req.raw.signal, avoidRuntimeSwitch);
   });
 
   app.post('/v1/audio/speech', async (c) => {
