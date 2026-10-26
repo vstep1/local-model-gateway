@@ -259,4 +259,53 @@ describe('cli doctor output', () => {
     assert.equal(bypass?.ok, false);
     assert.match(bypass?.whyItMatters ?? '', /outside the coordinator/);
   });
+
+
+  it('recognizes managed group endpoints while still flagging unrelated llama servers', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'local-model-gateway-doctor-'));
+    await fs.writeFile(path.join(root, 'local-model-gateway.config.yaml'), [
+      'server:', '  host: 127.0.0.1', '  port: 18792',
+      'runtimes:', '  owner:',
+      '    base_url: http://127.0.0.1:11535/v1',
+      '    health_url: http://127.0.0.1:11535/v1/models',
+      '    health_urls: [http://127.0.0.1:11537/health]',
+      '    embedding_models:',
+      '      companion:',
+      '        model: embedding-checkpoint',
+      '        base_url: http://127.0.0.1:11538/v1',
+      '      scalar: installed-embedding',
+      '    service_script: ./managed-group.sh',
+      '    start_args: [start]', '    stop_args: [stop]', '',
+    ].join('\n'));
+    let ports = [11535, 11537, 11538];
+    let statusAvailable = true;
+    const probes: DoctorProbes = {
+      portOpen: async () => true,
+      httpGet: async (url) => url.endsWith('/status') && !statusAvailable
+        ? { ok: false, status: 503 }
+        : { ok: true, status: 200, body: { active_work: [], gpu_queue: [] } },
+      listProcesses: async () => ports.map((port) => ({
+        args: `/managed/llama-server --port ${port}`, command: 'llama-server', pid: port, ppid: 1,
+      })),
+      listeningPorts: async (pid) => [pid],
+    };
+    try {
+      const check = async () => (await runDoctor(root, { probes }))
+        .find((item) => item.id === 'direct_llama_process_bypass')!;
+      const managed = await check();
+      assert.equal(managed.ok, true);
+      assert.notEqual(managed.status, 'warn');
+      ports = [...ports, 11999];
+      const unrelated = await check();
+      assert.equal(unrelated.ok, false);
+      assert.deepEqual((unrelated.evidence?.processes as Array<{ pid: number }>).map((item) => item.pid), [11999]);
+      ports = [11537, 11538];
+      statusAvailable = false;
+      const unverified = await check();
+      assert.equal(unverified.ok, true);
+      assert.equal(unverified.status, 'warn');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

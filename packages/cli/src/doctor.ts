@@ -479,7 +479,10 @@ async function processGuardChecks(
   ));
   const managedRuntimePorts = new Set(
     config.managedRuntimes
-      .flatMap((runtime) => [runtime.baseUrl, runtime.healthUrl])
+      .flatMap((runtime) => [runtime.baseUrl, runtime.healthUrl, ...runtime.healthUrls ?? [],
+        ...Object.values(runtime.embeddingModels ?? {}).flatMap((mapping) =>
+          typeof mapping === 'string' ? [] : [mapping.baseUrl]),
+      ])
       .map(portFromUrl)
       .filter((port): port is number => typeof port === 'number'),
   );
