@@ -14,6 +14,7 @@ import {
   ensureDir,
 } from '@local-model-gateway/core';
 import { registerOpenAiRoutes } from './openai-routes.js';
+import { registerFastMcpResponseHandling } from './fastmcp-response.js';
 import { Scheduler } from '@local-model-gateway/core';
 import { registerTools } from './tools/index.js';
 import type { ActiveRuntimeSettings, GatewayConfig } from '@local-model-gateway/core';
@@ -241,6 +242,8 @@ export async function startGateway(): Promise<void> {
     }
     await next();
   });
+
+  registerFastMcpResponseHandling(app);
 
   registerDashboardRoute(app, Boolean(config.authToken));
 

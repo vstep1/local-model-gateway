@@ -439,6 +439,80 @@ describe('openai-compatible routes', () => {
     }
   });
 
+  it('preserves tool-call history and reasoning through managed streaming chat', async () => {
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const toolCall = {
+      id: 'call_library_1',
+      type: 'function',
+      function: { name: 'search_library', arguments: '{"query":"water storage"}' },
+    };
+    const toolChunk = {
+      id: 'chatcmpl-tool-call',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...toolCall }] }, finish_reason: 'tool_calls' }],
+    };
+    const streamedResponse = `data: ${JSON.stringify(toolChunk)}\n\ndata: [DONE]\n\n`;
+    const server = http.createServer((req, res) => {
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        receivedBodies.push(body);
+        if (body.stream) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.end(streamedResponse);
+        } else {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Use the source.' } }] }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const harness = await createOpenAiApp();
+    try {
+      const coordinator = new GpuCoordinator(
+        [runtime('tool-runtime', `http://127.0.0.1:${address.port}/v1`)],
+        harness.store,
+        { isHealthy: async () => true, runServiceCommand: async () => undefined },
+      );
+      const app = new Hono();
+      registerOpenAiRoutes(app, harness.scheduler, harness.store.getRuntimeSettings(),
+        () => ['tool-runtime'], undefined, coordinator);
+      const tools = [{ type: 'function', function: {
+        name: 'search_library', parameters: { type: 'object', properties: { query: { type: 'string' } } },
+      } }];
+      const initialMessages = [{ role: 'user', content: 'Find a source about water storage.', name: 'reader' }];
+      const first = await app.request('/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'tool-runtime', messages: initialMessages, tools, stream: true }),
+      });
+      assert.equal(first.status, 200);
+      assert.equal(await first.text(), streamedResponse);
+      const messages = [
+        ...initialMessages,
+        { role: 'assistant', content: null, tool_calls: [toolCall], reasoning_content: 'Search the local library.' },
+        { role: 'tool', content: 'Retrieved passage.', tool_call_id: toolCall.id, name: 'search_library' },
+      ];
+      const second = await app.request('/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'tool-runtime', messages, tools, stream: false }),
+      });
+      assert.equal(second.status, 200);
+      assert.equal((await second.json()).choices[0].message.content, 'Use the source.');
+      assert.deepEqual(receivedBodies[0]?.messages, initialMessages);
+      assert.deepEqual(receivedBodies[1]?.messages, messages);
+      assert.deepEqual(receivedBodies[1]?.tools, tools);
+      assert.equal(coordinator.status().active_work.length, 0);
+    } finally {
+      await harness.cleanup();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('passes through streaming chat completion chunks from upstreams without buffering', async () => {
     let receivedBody: { model?: string; stream?: boolean } | null = null;
     let resolveSecondChunk!: () => void;

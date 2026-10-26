@@ -13,7 +13,7 @@ const chatSchema = z
         z.object({
           role: z.enum(['system', 'user', 'assistant', 'tool']),
           content: z.unknown(),
-        }),
+        }).passthrough(), // Keep tool-call IDs, assistant calls, names and runtime reasoning metadata.
       )
       .min(1),
     max_queue_wait_ms: z.number().int().positive().optional(),
