@@ -61,7 +61,7 @@ export function makeProxyError(status: number, message: string): Response {
 
 export async function proxyOpenAiJson(
   upstreams: OpenAiUpstreamConfig[],
-  path: '/audio/speech' | '/chat/completions' | '/responses',
+  path: '/audio/speech' | '/chat/completions' | '/responses' | '/embeddings',
   body: Record<string, unknown>,
   model: string,
   clientSignal?: AbortSignal,

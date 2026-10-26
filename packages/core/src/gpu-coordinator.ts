@@ -320,6 +320,25 @@ export class GpuCoordinator {
     return Boolean(model && this.runtimes.has(model.toLowerCase()));
   }
 
+  listEmbeddingModels(): Array<{ alias: string; runtimeAlias: string; upstreamModel: string; state: ManagedRuntimeState }> {
+    return Array.from(this.runtimes.values()).flatMap((runtime) =>
+      Object.entries(runtime.config.embeddingModels ?? {}).map(([alias, upstreamModel]) => ({
+        alias, runtimeAlias: runtime.config.alias, upstreamModel, state: runtime.state,
+      })));
+  }
+
+  hasEmbeddingModel(model: string): boolean {
+    return this.listEmbeddingModels().some((item) => item.alias === model);
+  }
+
+  async proxyEmbeddings(body: Record<string, unknown>, model: string, source: JobSource,
+    priority: PriorityTier, maxQueueWaitMs?: number, signal?: AbortSignal): Promise<Response> {
+    const mapping = this.listEmbeddingModels().find((item) => item.alias === model);
+    if (!mapping) return makeProxyError(404, `No managed embeddings model configured: ${model}`);
+    return this.proxyRuntime('/embeddings', body, mapping.runtimeAlias, source, priority,
+      maxQueueWaitMs, signal, mapping.upstreamModel, model);
+  }
+
   listModels(): string[] {
     return Array.from(this.runtimes.values())
       .filter((runtime) => runtime.config.enabled)
@@ -622,19 +641,21 @@ export class GpuCoordinator {
   }
 
   private async proxyRuntime(
-    path: '/audio/speech' | '/chat/completions' | '/responses',
+    path: '/audio/speech' | '/chat/completions' | '/responses' | '/embeddings',
     body: Record<string, unknown>,
     model: string,
     source: JobSource,
     priority: PriorityTier,
     maxQueueWaitMs: number | undefined,
     signal?: AbortSignal,
+    upstreamModel?: string,
+    requestedModel = model,
   ): Promise<Response> {
     let lease: GpuLease;
     try {
       lease = await this.acquire('runtime', {
         maxQueueWaitMs,
-        metadata: { endpoint: `/v1${path}` },
+        metadata: { endpoint: `/v1${path}`, requestedModel },
         model,
         priority,
         signal,
@@ -650,7 +671,8 @@ export class GpuCoordinator {
 
     try {
       const upstream = this.runtimeToUpstream(lease.runtime!);
-      const requestBody = mergeStopSequences(body, lease.runtime!.stopSequences);
+      if (upstreamModel) upstream.upstreamModel = upstreamModel;
+      const requestBody = path === '/embeddings' ? body : mergeStopSequences(body, lease.runtime!.stopSequences);
       const telemetry = this.proxyTelemetryCallbacks(lease.workItemId);
       this.updateTelemetry(lease.workItemId, {
         phase: 'prefill',
@@ -1164,6 +1186,7 @@ export class GpuCoordinator {
     runtimeTelemetry: Map<string, RuntimeProgressTelemetry>,
   ): GpuQueueStatusItem {
     const itemFailureCategory = failureCategory(item.state, item.errorText);
+    const metadata = JSON.parse(item.metadataJson) as Record<string, unknown>;
     return {
       activeDurationMs: this.workActiveDurationMs(item),
       ageMs: ageMs(item.createdAt) ?? 0,
@@ -1173,7 +1196,7 @@ export class GpuCoordinator {
       failureCategory: itemFailureCategory,
       finishedAt: item.finishedAt,
       id: item.id,
-      model: item.model,
+      model: typeof metadata.requestedModel === 'string' ? metadata.requestedModel : item.model,
       priority: item.priority,
       publicJobId: item.publicJobId,
       runtimeAlias: item.model,

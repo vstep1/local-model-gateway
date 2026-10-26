@@ -44,6 +44,15 @@ const responsesSchema = z
   })
   .passthrough();
 
+const embeddingsSchema = z.object({
+  model: z.string().trim().min(1),
+  input: z.union([z.string().min(1), z.array(z.string().min(1)).min(1).max(256)]),
+  dimensions: z.number().int().positive().optional(),
+  encoding_format: z.enum(['float', 'base64']).optional(),
+  max_queue_wait_ms: z.number().int().positive().optional(),
+  priority: z.number().int().optional(),
+});
+
 const audioSpeechSchema = z
   .object({
     input: z.string().refine((value) => value.trim().length > 0, 'input must be non-empty'),
@@ -359,6 +368,21 @@ export function registerOpenAiRoutes(
     }));
 
     return Response.json({ object: 'list', data });
+  });
+
+  app.post('/v1/embeddings', async (c) => {
+    let parsed: z.infer<typeof embeddingsSchema>;
+    try {
+      parsed = embeddingsSchema.parse(await c.req.json());
+    } catch (error) {
+      return makeError(400, error instanceof Error ? error.message : 'Invalid embeddings request');
+    }
+    if (!gpuCoordinator?.hasEmbeddingModel(parsed.model)) {
+      return makeError(404, `No managed embeddings model configured: ${parsed.model}`);
+    }
+    const { priority, max_queue_wait_ms: maxQueueWaitMs, ...body } = parsed;
+    return gpuCoordinator.proxyEmbeddings(body, parsed.model, 'openai', asPriority(priority) ?? 2,
+      maxQueueWaitMs ?? settings.maxQueueWaitMs, c.req.raw.signal);
   });
 
   app.post('/v1/audio/speech', async (c) => {

@@ -963,3 +963,124 @@ describe('openai-compatible routes', () => {
     }
   });
 });
+
+describe('managed embeddings', () => {
+  it('lets an interactive request pass queued background batches without interrupting active work', async () => {
+    const harness = await createOpenAiApp();
+    const received: Array<{ input: string; release: () => void }> = [];
+    const server = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      received.push({ input: body.input, release: () => {
+        if (res.writableEnded) return;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ object: 'list', data: [{ index: 0, embedding: [1, 0] }] }));
+      } });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address() as { port: number };
+    let starts = 0;
+    const coordinator = new GpuCoordinator([{ ...runtime('chat-owner', `http://127.0.0.1:${address.port}/v1`),
+      embeddingModels: { 'embeddinggemma-2': 'embeddinggemma-2:270m-bf16-text' } }], harness.store, {
+      isHealthy: async () => starts > 0,
+      runServiceCommand: async () => { starts++; },
+    });
+    const app = new Hono();
+    registerOpenAiRoutes(app, harness.scheduler, harness.store.getRuntimeSettings(), () => [], undefined, coordinator);
+    const post = async (input: string, priority?: number) => app.request('/v1/embeddings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'embeddinggemma-2', input, priority, max_queue_wait_ms: 5000 }),
+    });
+    const pending: Array<Promise<unknown>> = [];
+    try {
+      const active = post('active batch', 0).then((response) => response.json());
+      pending.push(active);
+      await waitFor(() => received.length === 1);
+      const background = post('next background batch', 0).then((response) => response.json());
+      pending.push(background);
+      await waitFor(() => harness.store.listQueuedGpuWorkItems().length === 1);
+      const interactive = post('interactive search').then((response) => response.json());
+      pending.push(interactive);
+      await waitFor(() => harness.store.listQueuedGpuWorkItems().length === 2);
+      assert.deepEqual(harness.store.listQueuedGpuWorkItems().map((item) => item.priority), [2, 0]);
+      assert.equal(received.length, 1);
+      assert.equal(coordinator.status().active_work[0].model, 'embeddinggemma-2');
+      assert.equal(coordinator.status().active_work[0].runtimeAlias, 'chat-owner');
+      assert.equal(coordinator.status().active_work[0].priority, 0);
+      received[0].release();
+      await active;
+      await waitFor(() => received.length === 2);
+      assert.equal(received[1].input, 'interactive search');
+      received[1].release();
+      await interactive;
+      await waitFor(() => received.length === 3);
+      assert.equal(received[2].input, 'next background batch');
+      received[2].release();
+      await background;
+      assert.equal(starts, 1);
+      assert.equal(coordinator.status().active_work.length, 0);
+    } finally {
+      for (const request of received) request.release();
+      server.closeAllConnections();
+      await Promise.allSettled(pending);
+      await harness.cleanup();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('routes embeddings and chat through one resident service with distinct model names', async () => {
+    const harness = await createOpenAiApp();
+    const received: Array<{ path: string; body: Record<string, unknown> }> = [];
+    let starts = 0;
+    const server = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      received.push({ path: req.url!, body });
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(req.url === '/v1/embeddings'
+        ? { object: 'list', data: [{ index: 0, embedding: [0.2, 0.8] }], model: body.model }
+        : { choices: [{ message: { content: 'ok' } }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address() as { port: number };
+    const coordinator = new GpuCoordinator([{ ...runtime('chat-owner', `http://127.0.0.1:${address.port}/v1`),
+      embeddingModels: { 'embeddinggemma-2': 'embeddinggemma-2:270m-bf16-text' } }], harness.store, {
+      isHealthy: async () => starts > 0,
+      runServiceCommand: async () => { starts++; },
+    });
+    const app = new Hono();
+    registerOpenAiRoutes(app, harness.scheduler, harness.store.getRuntimeSettings(), () => [], undefined, coordinator);
+    const post = (url: string, body: unknown) => app.request(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      assert.equal((await post('/v1/embeddings', { model: 'unknown', input: 'water' })).status, 404);
+      assert.equal((await post('/v1/embeddings', { model: 'embeddinggemma-2', input: [] })).status, 400);
+      assert.equal(received.length, 0);
+      const result = await post('/v1/embeddings', { model: 'embeddinggemma-2', input: ['water', 'shelter'], dimensions: 2, priority: 0, max_queue_wait_ms: 1000 });
+      assert.equal(result.status, 200);
+      assert.deepEqual((await result.json()).data[0].embedding, [0.2, 0.8]);
+      const work = coordinator.status().recent_work.find((item) => item.model === 'embeddinggemma-2');
+      assert.ok(work);
+      assert.equal(work.runtimeAlias, 'chat-owner');
+      assert.equal(work.priority, 0);
+      assert.equal(harness.store.getGpuWorkItemById(work.id)?.model, 'chat-owner');
+      assert.equal('priority' in received[0].body, false);
+      assert.equal('max_queue_wait_ms' in received[0].body, false);
+      const chat = await post('/v1/chat/completions', { model: 'chat-owner', messages: [{ role: 'user', content: 'hello' }] });
+      assert.equal(chat.status, 200);
+      await chat.text();
+      assert.equal(starts, 1);
+      assert.equal(received[0].body.model, 'embeddinggemma-2:270m-bf16-text');
+      assert.deepEqual(received[0].body.input, ['water', 'shelter']);
+      assert.equal(received[1].body.model, 'chat-owner');
+      assert.equal(coordinator.status().active_work.length, 0);
+      assert.equal(coordinator.listEmbeddingModels()[0].runtimeAlias, 'chat-owner');
+    } finally {
+      await harness.cleanup();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

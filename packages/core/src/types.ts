@@ -190,6 +190,7 @@ export interface OpenAiUpstreamConfig {
 }
 
 export interface ManagedRuntimeConfig {
+  embeddingModels?: Record<string, string>;
   alias: string;
   baseUrl: string;
   contextNotes: string | null;

@@ -246,7 +246,7 @@ export function registerTools(
 
   server.addTool({
     name: 'list_models',
-    description: 'List model aliases from the MCP-managed LoRA registry, optionally including managed runtime aliases.',
+    description: 'List model aliases from the MCP-managed LoRA registry, optionally including managed runtime and embedding aliases.',
     parameters: z.object({
       enabled_only: z.boolean().optional().default(false),
       include_runtimes: z.boolean().optional().default(false),
@@ -255,7 +255,7 @@ export function registerTools(
       return textResult({
         models: registry.listModels(args.enabled_only),
         ...(args.include_runtimes && gpuCoordinator
-          ? { runtime_models: gpuCoordinator.listModels() }
+          ? { runtime_models: gpuCoordinator.listModels(), embedding_models: gpuCoordinator.listEmbeddingModels() }
           : {}),
       });
     },
@@ -263,11 +263,12 @@ export function registerTools(
 
   server.addTool({
     name: 'list_runtime_models',
-    description: 'List managed local OpenAI-compatible runtime aliases and runtime settings.',
+    description: 'List managed local OpenAI-compatible runtime settings and embedding aliases with their owning runtime.',
     parameters: z.object({}),
     execute: async () => {
       return textResult({
         runtime_models: gpuCoordinator?.listRuntimeModels() ?? [],
+        embedding_models: gpuCoordinator?.listEmbeddingModels() ?? [],
       });
     },
   });

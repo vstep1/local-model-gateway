@@ -141,7 +141,13 @@ export function discoveryManifest(
     dashboard_url: urls.dashboard,
     default_model: activeSettings.defaultModel,
     auth_required: Boolean(config.authToken),
-    models: [...loraModels, ...runtimeModels, ...externalModels].sort((a, b) => a.id.localeCompare(b.id)),
+    models: [...loraModels, ...runtimeModels, ...externalModels,
+      ...gpuCoordinator.listEmbeddingModels().map((model) => ({
+        id: model.alias, kind: 'managed_embedding', runtime_alias: model.runtimeAlias,
+        upstream_model: model.upstreamModel, state: model.state, supports_embeddings: true,
+        supports_streaming: false, supports_reasoning: false,
+      })),
+    ].sort((a, b) => a.id.localeCompare(b.id)),
   });
 }
 
@@ -153,7 +159,8 @@ export function openAiModelAliases(
   const enabled = registry.listModels(true).map((model) => model.alias);
   const remote = upstreamPool.listModels();
   const managed = gpuCoordinator.listModels();
-  return Array.from(new Set([...enabled, ...managed, ...remote])).sort();
+  const embeddings = gpuCoordinator.listEmbeddingModels().map((model) => model.alias);
+  return Array.from(new Set([...enabled, ...managed, ...remote, ...embeddings])).sort();
 }
 
 export async function startGateway(): Promise<void> {

@@ -269,6 +269,12 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
         contextNotes: record.contextNotes || record.context_notes
           ? String(record.contextNotes ?? record.context_notes)
           : null,
+        embeddingModels: Object.fromEntries(Object.entries(asRecord(record.embeddingModels ?? record.embedding_models)).map(([name, value]) => {
+          if (!name.trim() || typeof value !== 'string' || !value.trim()) {
+            throw new Error(`Invalid embedding model mapping for runtime ${alias}`);
+          }
+          return [name.trim(), value.trim()];
+        })),
         contextWindow: asNullableNumber(record.contextWindow ?? record.context_window),
         enabled: asBoolean(record.enabled, true),
         healthUrl,

@@ -45,6 +45,10 @@ function makeToolHarness(withGpu = true): {
         cancelRuntimeRequest: (id: string) => (id === 'work-1' ? { id, state: 'cancelled' } : null),
         forceUnloadRuntime: async (alias: string, reason: string) => ({ alias, reason, unloaded: true }),
         listModels: () => ['quickstart-mock'],
+        listEmbeddingModels: () => [{
+          alias: 'embeddinggemma-2', runtimeAlias: 'quickstart-mock',
+          upstreamModel: 'embeddinggemma-2:270m-bf16-text', state: 'loaded',
+        }],
         listRuntimeModels: () => [
           {
             alias: 'quickstart-mock',
@@ -157,6 +161,11 @@ describe('gateway setup tools', () => {
     assert.equal(((await execTool(tools, 'list_jobs', { limit: 5, state: 'succeeded' })).jobs as unknown[]).length, 1);
     assert.equal(((await execTool(tools, 'list_models', { enabled_only: true, include_runtimes: true })).runtime_models as unknown[]).length, 1);
     assert.equal(((await execTool(tools, 'list_runtime_models')).runtime_models as unknown[]).length, 1);
+    const expectedEmbeddings = [{ alias: 'embeddinggemma-2', runtimeAlias: 'quickstart-mock',
+      upstreamModel: 'embeddinggemma-2:270m-bf16-text', state: 'loaded' }];
+    assert.deepEqual((await execTool(tools, 'list_models', { include_runtimes: true })).embedding_models, expectedEmbeddings);
+    assert.deepEqual((await execTool(tools, 'list_runtime_models')).embedding_models, expectedEmbeddings);
+    assert.equal('embedding_models' in await execTool(tools, 'list_models'), false);
     assert.equal(((await execTool(tools, 'runtime_status')).managed_runtimes as unknown[]).length, 1);
     assert.equal(((await execTool(tools, 'runtime_history', { limit: 1, runtime_alias: 'quickstart-mock' })).runtime_timeline as unknown[]).length, 1);
     assert.equal((await execTool(tools, 'cancel_runtime_request', { work_item_id: 'work-1' })).work_item instanceof Object, true);
@@ -170,6 +179,7 @@ describe('gateway setup tools', () => {
 
   it('reports user-facing errors for missing resources and invalid updates', async () => {
     const { tools } = makeToolHarness(false);
+    assert.deepEqual((await execTool(tools, 'list_runtime_models')).embedding_models, []);
 
     await assert.rejects(
       () => tools.get('get_job')!.execute({ job_id: 'missing' }),
