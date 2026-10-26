@@ -1029,6 +1029,60 @@ describe('managed embeddings', () => {
     }
   });
 
+  it('lists shared chat aliases and routes JSON, SSE and Responses without restarting their engine', async () => {
+    const harness = await createOpenAiApp();
+    const received: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const commands: string[] = [];
+    const server = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      received.push({ path: req.url!, body });
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(`data: ${JSON.stringify({ model: body.model, choices: [{ delta: { content: 'streamed alias' } }] })}\n\ndata: [DONE]\n\n`);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ model: body.model, choices: [{ message: { content: 'alias response' } }] }));
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address() as { port: number };
+    const coordinator = new GpuCoordinator([{ ...runtime('owner', `http://127.0.0.1:${address.port}/v1`),
+      chatModels: { alternate: 'installed-variant' },
+    }], harness.store, {
+      isHealthy: async () => commands.length > 0,
+      runServiceCommand: async (_runtime, args) => { commands.push(args[0]); },
+    });
+    const app = new Hono();
+    registerOpenAiRoutes(app, harness.scheduler, harness.store.getRuntimeSettings(), () => coordinator.listModels(), undefined, coordinator);
+    const post = (url: string, body: unknown) => app.request(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      assert.deepEqual((await (await app.request('/v1/models')).json()).data.map((model: { id: string }) => model.id), ['alternate', 'owner']);
+      for (const stream of [false, true]) {
+        const response = await post('/v1/chat/completions', { model: 'alternate',
+          messages: [{ role: 'user', content: 'hello' }], stream });
+        assert.equal(response.status, 200);
+        const text = await response.text();
+        assert.match(text, /installed-variant/);
+        if (stream) assert.match(text, /data: \[DONE\]/);
+      }
+      const response = await post('/v1/responses', { model: 'alternate', input: 'hello', stream: false });
+      assert.equal(response.status, 200);
+      await response.text();
+      assert.deepEqual(received.map((request) => request.path), ['/v1/chat/completions', '/v1/chat/completions', '/v1/responses']);
+      assert.ok(received.every((request) => request.body.model === 'installed-variant'));
+      assert.deepEqual(commands, ['true']);
+      assert.ok(coordinator.status().recent_work.every((work) => work.model === 'alternate' && work.runtimeAlias === 'owner'));
+    } finally {
+      server.closeAllConnections();
+      await harness.cleanup();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('routes embeddings and chat through one resident service with distinct model names', async () => {
     const harness = await createOpenAiApp();
     const received: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -1082,6 +1136,140 @@ describe('managed embeddings', () => {
       assert.equal(coordinator.status().active_work.length, 0);
       assert.equal(coordinator.listEmbeddingModels()[0].runtimeAlias, 'chat-owner');
     } finally {
+      await harness.cleanup();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('managed background chat admission', () => {
+  it('honors background residency guards for chat and Responses while preserving foreground defaults', async () => {
+    for (const endpoint of ['/v1/chat/completions', '/v1/responses']) {
+      const harness = await createOpenAiApp();
+      const received: Array<Record<string, unknown>> = [];
+      const commands: string[] = [];
+      const healthy = new Set(['foreign']);
+      const server = http.createServer(async (request, response) => {
+        let raw = '';
+        for await (const chunk of request) raw += chunk;
+        received.push(JSON.parse(raw));
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }));
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address() as { port: number };
+      const base = `http://127.0.0.1:${address.port}/v1`;
+      const coordinator = new GpuCoordinator(['owner', 'foreign'].map((alias) => ({
+        ...runtime(alias, base), startArgs: ['start'], stopArgs: ['stop'],
+      })), harness.store, {
+        isHealthy: async (config) => healthy.has(config.alias),
+        runServiceCommand: async (config, args) => {
+          commands.push(`${config.alias}:${args[0]}`);
+          if (args[0] === 'start') healthy.add(config.alias); else healthy.delete(config.alias);
+        },
+      });
+      const app = new Hono();
+      registerOpenAiRoutes(app, harness.scheduler, harness.store.getRuntimeSettings(), () => [], undefined, coordinator);
+      const input = endpoint.endsWith('/responses') ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] };
+      const post = (extra: Record<string, unknown>) => app.request(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'owner', ...input, ...extra }),
+      });
+      try {
+        assert.equal((await post({ avoid_runtime_switch: 'true' })).status, 400);
+        assert.equal((await post({ priority: '0' })).status, 400);
+        const deferred = await post({ priority: 0, avoid_runtime_switch: true, max_queue_wait_ms: 1000 });
+        assert.equal(deferred.status, 409);
+        assert.match(await deferred.text(), /resident/);
+        assert.deepEqual(commands, []);
+        assert.equal(received.length, 0);
+        assert.equal(coordinator.status().recent_work[0].priority, 0);
+        const foreground = await post({});
+        assert.equal(foreground.status, 200);
+        await foreground.text();
+        assert.deepEqual(commands, ['foreign:stop', 'owner:start']);
+        const foregroundWork = coordinator.status().recent_work.find((work) => work.state === 'succeeded')!;
+        assert.equal(foregroundWork.priority, 2);
+        assert.equal(JSON.parse(harness.store.getGpuWorkItemById(foregroundWork.id)!.metadataJson).avoidRuntimeSwitch, false);
+        const resident = await post({ priority: 0, avoid_runtime_switch: true, max_queue_wait_ms: 1000 });
+        assert.equal(resident.status, 200);
+        await resident.text();
+        assert.equal(received.length, 2);
+        assert.ok(received.every((body) => !('priority' in body) && !('avoid_runtime_switch' in body) && !('max_queue_wait_ms' in body)));
+        assert.deepEqual(commands, ['foreign:stop', 'owner:start']);
+      } finally {
+        server.closeAllConnections();
+        await harness.cleanup();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  });
+
+  it('rechecks the guard when foreground work changes residency ahead of a queued setup alias', async () => {
+    const harness = await createOpenAiApp();
+    const received: Array<{ model: string; release: () => void }> = [];
+    const healthy = new Set<string>();
+    const commands: string[] = [];
+    const pending: Array<Promise<unknown>> = [];
+    const server = http.createServer(async (request, response) => {
+      let raw = '';
+      for await (const chunk of request) raw += chunk;
+      const body = JSON.parse(raw);
+      received.push({ model: body.model, release: () => {
+        if (response.writableEnded) return;
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ choices: [{ message: { content: 'done' } }] }));
+      } });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address() as { port: number };
+    const base = `http://127.0.0.1:${address.port}/v1`;
+    const coordinator = new GpuCoordinator([
+      { ...runtime('owner', base), startArgs: ['start'], stopArgs: ['stop'], chatModels: { 'setup-alias': 'variant' } },
+      { ...runtime('foreign', base), startArgs: ['start'], stopArgs: ['stop'] },
+    ], harness.store, {
+      isHealthy: async (config) => healthy.has(config.alias),
+      runServiceCommand: async (config, args) => {
+        commands.push(`${config.alias}:${args[0]}`);
+        if (args[0] === 'start') healthy.add(config.alias); else healthy.delete(config.alias);
+      },
+    });
+    const app = new Hono();
+    registerOpenAiRoutes(app, harness.scheduler, harness.store.getRuntimeSettings(), () => [], undefined, coordinator);
+    const post = async (model: string, extra: Record<string, unknown> = {}) => app.request('/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'check' }], max_queue_wait_ms: 5000, ...extra }),
+    });
+    try {
+      const active = post('owner').then((response) => response.text());
+      pending.push(active);
+      await waitFor(() => received.length === 1);
+      const background = post('setup-alias', { priority: 0, avoid_runtime_switch: true });
+      pending.push(background);
+      await waitFor(() => harness.store.listQueuedGpuWorkItems().length === 1);
+      const foreground = post('foreign').then((response) => response.text());
+      pending.push(foreground);
+      await waitFor(() => harness.store.listQueuedGpuWorkItems().length === 2);
+      assert.deepEqual(harness.store.listQueuedGpuWorkItems().map((work) => work.priority), [2, 0]);
+      received[0].release();
+      await active;
+      await waitFor(() => received.length === 2);
+      assert.equal(received[1].model, 'foreign');
+      received[1].release();
+      await foreground;
+      const deferred = await background;
+      assert.equal(deferred.status, 409);
+      assert.match(await deferred.text(), /foreign.*resident/);
+      assert.deepEqual(received.map((request) => request.model), ['owner', 'foreign']);
+      assert.deepEqual(commands, ['owner:start', 'owner:stop', 'foreign:start']);
+      const work = coordinator.status().recent_work.find((item) => item.model === 'setup-alias')!;
+      assert.equal(work.runtimeAlias, 'owner');
+      assert.equal(work.priority, 0);
+      assert.equal(work.state, 'failed');
+    } finally {
+      received.forEach((request) => request.release());
+      server.closeAllConnections();
+      await Promise.allSettled(pending);
       await harness.cleanup();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

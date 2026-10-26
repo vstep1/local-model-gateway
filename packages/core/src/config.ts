@@ -212,6 +212,7 @@ function validateOpenAiUpstreams(
     managedRuntimes.flatMap((runtime) => [
       runtime.alias.toLowerCase(),
       runtime.upstreamModel.toLowerCase(),
+      ...Object.keys(runtime.chatModels ?? {}).map((alias) => alias.toLowerCase()),
     ]),
   );
 
@@ -271,7 +272,7 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
     }
   }
 
-  return records
+  const runtimes = records
     .map((record): ManagedRuntimeConfig | null => {
       const alias = String(record.alias ?? record.model ?? '').trim();
       if (!alias) return null;
@@ -282,6 +283,17 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
       const extraHealthUrls = record.healthUrls ?? record.health_urls ?? [];
       if (!Array.isArray(extraHealthUrls)) throw new Error(`Invalid health_urls for runtime ${alias}: expected a list`);
       const healthUrls = extraHealthUrls.map((url) => managedEndpointUrl(url, `health endpoint for ${alias}`));
+      const ollamaCreateModels = record.ollamaCreateModels ?? record.ollama_create_models ?? [];
+      if (!Array.isArray(ollamaCreateModels) || ollamaCreateModels.some((name) =>
+        typeof name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(name))) {
+        throw new Error(`Invalid Ollama import allowlist for runtime ${alias}`);
+      }
+      if (ollamaCreateModels.length) {
+        managedEndpointUrl(baseUrl, `Ollama import endpoint for ${alias}`);
+        if (asNumber(record.maxConcurrency ?? record.max_concurrency, 1) !== 1) {
+          throw new Error(`Ollama imports require max_concurrency 1 for runtime ${alias}`);
+        }
+      }
 
       return {
         alias,
@@ -298,6 +310,13 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
           }
           return [name.trim(), { model: mapping.model.trim(),
             baseUrl: managedEndpointUrl(mapping.baseUrl ?? mapping.base_url, `embedding endpoint for ${alias}/${name}`) }];
+        })),
+        ollamaCreateModels,
+        chatModels: Object.fromEntries(Object.entries(asRecord(record.chatModels ?? record.chat_models)).map(([name, value]) => {
+          if (!name.trim() || typeof value !== 'string' || !value.trim()) {
+            throw new Error(`Invalid chat model mapping for runtime ${alias}`);
+          }
+          return [name.trim(), value.trim()];
         })),
         contextWindow: asNullableNumber(record.contextWindow ?? record.context_window),
         enabled: asBoolean(record.enabled, true),
@@ -324,6 +343,16 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
       };
     })
     .filter((runtime): runtime is ManagedRuntimeConfig => Boolean(runtime && runtime.enabled));
+  const aliases = new Set(runtimes.flatMap((runtime) =>
+    [runtime.alias, ...Object.keys(runtime.embeddingModels ?? {})].map((name) => name.toLowerCase())));
+  for (const runtime of runtimes) {
+    for (const alias of Object.keys(runtime.chatModels ?? {})) {
+      const key = alias.toLowerCase();
+      if (aliases.has(key)) throw new Error(`Chat model alias is already configured: ${alias}`);
+      aliases.add(key);
+    }
+  }
+  return runtimes;
 }
 
 export function validateGatewayConfig(config: GatewayConfig): void {

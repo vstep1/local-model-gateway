@@ -8,6 +8,7 @@ import { GpuCoordinator } from '@local-model-gateway/core';
 
 const chatSchema = z
   .object({
+    avoid_runtime_switch: z.boolean().optional(),
     messages: z
       .array(
         z.object({
@@ -30,6 +31,7 @@ const chatSchema = z
 
 const responsesSchema = z
   .object({
+    avoid_runtime_switch: z.boolean().optional(),
     input: z.unknown(),
     instructions: z.string().optional(),
     max_queue_wait_ms: z.number().int().positive().optional(),
@@ -420,7 +422,9 @@ export function registerOpenAiRoutes(
       return makeError(400, message);
     }
 
-    const maxQueueWaitMs = parsed.max_queue_wait_ms ?? settings.maxQueueWaitMs;
+    const { priority, max_queue_wait_ms: requestedQueueWait,
+      avoid_runtime_switch: avoidRuntimeSwitch, ...upstreamBody } = parsed;
+    const maxQueueWaitMs = requestedQueueWait ?? settings.maxQueueWaitMs;
     const requestedModel = parsed.model?.trim() || settings.defaultModel;
     const stopRequested = isStopCommand(lastUserText(parsed.messages as ChatMessage[]));
 
@@ -434,18 +438,19 @@ export function registerOpenAiRoutes(
 
     if (gpuCoordinator?.hasModel(requestedModel)) {
       return gpuCoordinator.proxyChatCompletions(
-        parsed as Record<string, unknown>,
+        upstreamBody as Record<string, unknown>,
         requestedModel,
         'openai',
-        2,
+        asPriority(priority) ?? 2,
         maxQueueWaitMs,
         c.req.raw.signal,
+        avoidRuntimeSwitch,
       );
     }
 
     if (upstreamPool?.hasModel(requestedModel)) {
       return upstreamPool.proxyChatCompletions(
-        parsed as Record<string, unknown>,
+        upstreamBody as Record<string, unknown>,
         requestedModel,
         c.req.raw.signal,
       );
@@ -595,7 +600,9 @@ export function registerOpenAiRoutes(
       return makeError(400, message);
     }
 
-    const maxQueueWaitMs = parsed.max_queue_wait_ms ?? settings.maxQueueWaitMs;
+    const { priority, max_queue_wait_ms: requestedQueueWait,
+      avoid_runtime_switch: avoidRuntimeSwitch, ...upstreamBody } = parsed;
+    const maxQueueWaitMs = requestedQueueWait ?? settings.maxQueueWaitMs;
     const requestedModel = parsed.model?.trim() || settings.defaultModel;
     const messages = parseResponsesInputToMessages(parsed.input);
     if (parsed.instructions) {
@@ -614,18 +621,19 @@ export function registerOpenAiRoutes(
 
     if (gpuCoordinator?.hasModel(requestedModel)) {
       return gpuCoordinator.proxyResponses(
-        parsed as Record<string, unknown>,
+        upstreamBody as Record<string, unknown>,
         requestedModel,
         'openai',
-        2,
+        asPriority(priority) ?? 2,
         maxQueueWaitMs,
         c.req.raw.signal,
+        avoidRuntimeSwitch,
       );
     }
 
     if (upstreamPool?.hasModel(requestedModel)) {
       return upstreamPool.proxyResponses(
-        parsed as Record<string, unknown>,
+        upstreamBody as Record<string, unknown>,
         requestedModel,
         c.req.raw.signal,
       );

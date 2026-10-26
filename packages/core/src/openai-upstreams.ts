@@ -182,7 +182,7 @@ function clientClosedResponse(): Response {
   return makeProxyError(499, 'Client cancelled request');
 }
 
-function wrapResponseBody(
+export function wrapResponseBody(
   body: ReadableStream<Uint8Array> | null,
   upstreamController: AbortController,
   onComplete: (errorText?: string, outcome?: ProxyCompletionOutcome) => void,

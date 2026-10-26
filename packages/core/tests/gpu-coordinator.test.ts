@@ -250,6 +250,76 @@ async function createSchedulerHarness(
 }
 
 describe('gpu coordinator', () => {
+  it('serializes chat aliases under one owner and cancels only the requested alias', async () => {
+    const upstream = await startFakeOpenAiServer('shared-engine');
+    const store = createStore();
+    const { commands, hooks } = createHooks();
+    const coordinator = new GpuCoordinator([{ ...runtime('owner', upstream.baseUrl),
+      upstreamModel: 'default-tag', chatModels: { alternate: 'variant-tag', second: 'second-tag' },
+    }], store, hooks);
+    const pending: Array<Promise<unknown>> = [];
+    try {
+      const first = coordinator.proxyChatCompletions({ messages: [{ role: 'user', content: 'first' }] },
+        'owner', 'openai', 2, 5000).then(async (response) => ({ status: response.status, body: await response.json() }));
+      pending.push(first);
+      await upstream.waitForRequests(1);
+      const alternate = coordinator.proxyChatCompletions({ messages: [{ role: 'user', content: 'queued' }] },
+        'alternate', 'openai', 2, 5000);
+      pending.push(alternate);
+      await waitFor(() => store.listQueuedGpuWorkItems().length === 1);
+      assert.equal(upstream.requests.length, 1);
+      const queued = coordinator.status().gpu_queue.find((work) => work.state === 'queued');
+      assert.equal(queued?.runtimeAlias, 'owner');
+      assert.equal(queued?.model, 'alternate');
+      assert.equal(coordinator.cancelOpenAiRequests({ model: 'ALTERNATE' }).length, 1);
+      const cancelled = await alternate;
+      assert.equal(cancelled.status, 499);
+      await cancelled.text();
+      assert.equal(coordinator.status().active_work.length, 1);
+      upstream.releaseNext();
+      assert.equal((await first).status, 200);
+      const second = coordinator.proxyChatCompletions({ messages: [{ role: 'user', content: 'second' }] },
+        'second', 'openai', 2, 5000).then((response) => response.json());
+      pending.push(second);
+      await upstream.waitForRequests(2);
+      assert.equal(upstream.requests[0].body.model, 'default-tag');
+      assert.equal(upstream.requests[1].body.model, 'second-tag');
+      upstream.releaseNext();
+      await second;
+      assert.deepEqual(commands, ['owner:start']);
+      assert.deepEqual(coordinator.listModels(), ['alternate', 'owner', 'second']);
+      assert.equal(coordinator.listRuntimeModels().find((model) => model.alias === 'alternate')?.runtimeAlias, 'owner');
+    } finally {
+      upstream.requests.forEach((request) => request.release());
+      await Promise.allSettled(pending);
+      await upstream.close();
+      store.close();
+    }
+  });
+
+  it('routes MCP text generation aliases to the same owner and upstream model', async () => {
+    const upstream = await startFakeOpenAiServer('shared-engine');
+    const store = createStore();
+    const { commands, hooks } = createHooks();
+    const coordinator = new GpuCoordinator([{ ...runtime('owner', upstream.baseUrl),
+      chatModels: { alternate: 'variant-tag' },
+    }], store, hooks);
+    try {
+      const result = coordinator.generateText('hello', 'alternate', 'mcp', 1);
+      await upstream.waitForRequests(1);
+      assert.equal(upstream.requests[0].body.model, 'variant-tag');
+      assert.equal(coordinator.status().active_work[0].model, 'alternate');
+      assert.equal(coordinator.status().active_work[0].runtimeAlias, 'owner');
+      upstream.releaseNext('alias response');
+      assert.equal(await result, 'alias response');
+      assert.deepEqual(commands, ['owner:start']);
+    } finally {
+      upstream.requests.forEach((request) => request.release());
+      await upstream.close();
+      store.close();
+    }
+  });
+
   it('stores filters and prunes runtime timeline events', () => {
     const store = createStore();
     try {

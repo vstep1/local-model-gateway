@@ -27,6 +27,8 @@ import {
   type ProxyTelemetryCallbacks,
 } from './openai-upstreams.js';
 
+import { proxyOllamaCreate, type OllamaCreateRequest } from './ollama-import.js';
+
 const execFileAsync = promisify(execFile);
 
 function nowIso(): string {
@@ -316,8 +318,20 @@ export class GpuCoordinator {
     }
   }
 
+  private chatModel(model: string | undefined): { runtimeAlias: string; upstreamModel: string } | undefined {
+    if (!model) return undefined;
+    const key = model.toLowerCase();
+    const owner = this.runtimes.get(key);
+    if (owner) return { runtimeAlias: owner.config.alias, upstreamModel: owner.config.upstreamModel };
+    for (const runtime of this.runtimes.values()) {
+      const entry = Object.entries(runtime.config.chatModels ?? {}).find(([alias]) => alias.toLowerCase() === key);
+      if (entry) return { runtimeAlias: runtime.config.alias, upstreamModel: entry[1] };
+    }
+    return undefined;
+  }
+
   hasModel(model: string | undefined): boolean {
-    return Boolean(model && this.runtimes.has(model.toLowerCase()));
+    return this.chatModel(model) !== undefined;
   }
 
   listEmbeddingModels(): Array<{ alias: string; runtimeAlias: string; upstreamModel: string; baseUrl?: string; state: ManagedRuntimeState }> {
@@ -345,12 +359,13 @@ export class GpuCoordinator {
   listModels(): string[] {
     return Array.from(this.runtimes.values())
       .filter((runtime) => runtime.config.enabled)
-      .map((runtime) => runtime.config.alias)
+      .flatMap((runtime) => [runtime.config.alias, ...Object.keys(runtime.config.chatModels ?? {})])
       .sort();
   }
 
   listRuntimeModels(): Array<{
     alias: string;
+    runtimeAlias: string;
     contextNotes: string | null;
     contextWindow: number | null;
     state: ManagedRuntimeState;
@@ -364,9 +379,12 @@ export class GpuCoordinator {
     supportsStreaming: boolean;
   }> {
     return Array.from(this.runtimes.values())
-      .map((runtime) => ({
+      .flatMap((runtime) => Object.entries({
+        [runtime.config.alias]: runtime.config.upstreamModel, ...runtime.config.chatModels,
+      }).map(([alias, upstreamModel]) => ({
         activeRequests: runtime.activeRequests,
-        alias: runtime.config.alias,
+        alias,
+        runtimeAlias: runtime.config.alias,
         contextNotes: runtime.config.contextNotes,
         contextWindow: runtime.config.contextWindow,
         healthUrl: runtime.config.healthUrl,
@@ -376,8 +394,8 @@ export class GpuCoordinator {
         supportsAudio: runtime.config.supportsAudio === true,
         supportsReasoning: runtime.config.supportsReasoning,
         supportsStreaming: runtime.config.supportsStreaming,
-        upstreamModel: runtime.config.upstreamModel,
-      }))
+        upstreamModel,
+      })))
       .sort((a, b) => a.alias.localeCompare(b.alias));
   }
 
@@ -485,6 +503,48 @@ export class GpuCoordinator {
     };
   }
 
+  ollamaImportStatus(owner: string): Record<string, unknown> | null {
+    const runtime = this.runtimes.get(owner.toLowerCase())?.config;
+    if (!runtime) return null;
+    const enabled = Boolean(runtime.ollamaCreateModels?.length) && runtime.maxConcurrency === 1;
+    return { enabled, runtime_alias: runtime.alias, allowed_models: runtime.ollamaCreateModels ?? [],
+      max_concurrency: runtime.maxConcurrency, context_window: runtime.contextWindow,
+      max_queue_wait_ms: 45_000, timeout_ms: runtime.loadTimeoutMs,
+      blob_base_url: enabled ? new URL('/api/blobs', runtime.baseUrl).toString() : null,
+      create_path: `/admin/runtimes/${encodeURIComponent(runtime.alias)}/ollama/create` };
+  }
+
+  async importOllamaModel(owner: string, body: OllamaCreateRequest, signal?: AbortSignal): Promise<Response> {
+    const configured = this.runtimes.get(owner.toLowerCase())?.config;
+    if (!configured?.ollamaCreateModels?.includes(body.model)) {
+      return makeProxyError(404, 'This model is not allowlisted for imports on the requested runtime');
+    }
+    if (configured.maxConcurrency !== 1) return makeProxyError(409, 'Model imports require a serialized runtime');
+    if (body.parameters?.num_ctx && configured.contextWindow && body.parameters.num_ctx > configured.contextWindow) {
+      return makeProxyError(400, 'Requested model context exceeds the configured runtime context');
+    }
+    return new Promise<Response>((respond) => {
+      void this.withRuntime({ model: configured.alias, source: 'openai', priority: 0, signal,
+        maxQueueWaitMs: 45_000, metadata: { endpoint: '/admin/ollama/create', requestedModel: body.model,
+          avoidRuntimeSwitch: true },
+      }, async (runtime, runtimeSignal, lease) => {
+        let finish!: () => void;
+        let fail!: (error: Error) => void;
+        const completed = new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; });
+        const response = await proxyOllamaCreate(runtime, body, runtimeSignal, (error, outcome) => {
+          if (outcome === 'cancelled') this.cancelRuntimeRequest(lease.workItemId, 'Client cancelled model import');
+          if (error || outcome === 'cancelled') fail(new Error(error ?? 'Client cancelled model import'));
+          else finish();
+        }, this.proxyTelemetryCallbacks(lease.workItemId));
+        respond(response);
+        await completed;
+      }).catch((error: unknown) => {
+        respond(makeProxyError(error instanceof GpuAdmissionError ? error.status : 503,
+          error instanceof Error ? error.message : String(error)));
+      });
+    });
+  }
+
   async proxyChatCompletions(
     body: Record<string, unknown>,
     model: string,
@@ -492,8 +552,11 @@ export class GpuCoordinator {
     priority: PriorityTier,
     maxQueueWaitMs: number | undefined,
     signal?: AbortSignal,
+    avoidRuntimeSwitch = false,
   ): Promise<Response> {
-    return this.proxyRuntime('/chat/completions', body, model, source, priority, maxQueueWaitMs, signal);
+    const mapping = this.chatModel(model);
+    return this.proxyRuntime('/chat/completions', body, mapping?.runtimeAlias ?? model, source, priority,
+      maxQueueWaitMs, signal, mapping?.upstreamModel, model, avoidRuntimeSwitch);
   }
 
   async proxyResponses(
@@ -503,8 +566,11 @@ export class GpuCoordinator {
     priority: PriorityTier,
     maxQueueWaitMs: number | undefined,
     signal?: AbortSignal,
+    avoidRuntimeSwitch = false,
   ): Promise<Response> {
-    return this.proxyRuntime('/responses', body, model, source, priority, maxQueueWaitMs, signal);
+    const mapping = this.chatModel(model);
+    return this.proxyRuntime('/responses', body, mapping?.runtimeAlias ?? model, source, priority,
+      maxQueueWaitMs, signal, mapping?.upstreamModel, model, avoidRuntimeSwitch);
   }
 
   async proxyAudioSpeech(
@@ -557,11 +623,15 @@ export class GpuCoordinator {
     options: AcquireOptions,
     handler: (runtime: ManagedRuntimeConfig, signal: AbortSignal, lease: GpuLease) => Promise<T>,
   ): Promise<T> {
-    const lease = await this.acquire('runtime', options);
+    const mapping = this.chatModel(options.model);
+    const lease = await this.acquire('runtime', mapping ? {
+      ...options, model: mapping.runtimeAlias,
+      metadata: { requestedModel: options.model, ...options.metadata },
+    } : options);
     let releaseState: Exclude<GpuWorkState, 'queued' | 'running'> = 'succeeded';
     let errorText: string | undefined;
     try {
-      return await handler(lease.runtime!, lease.signal, lease);
+      return await handler(mapping ? { ...lease.runtime!, upstreamModel: mapping.upstreamModel } : lease.runtime!, lease.signal, lease);
     } catch (error) {
       const runtime = lease.runtime ? this.getRuntime(lease.runtime.alias) : null;
       releaseState = lease.signal.aborted ? 'cancelled' : 'failed';
@@ -603,7 +673,7 @@ export class GpuCoordinator {
     const cancellable = this.store.listGpuWorkItems(1000).filter((item) => (
       item.source === 'openai' &&
       (item.state === 'queued' || item.state === 'running') &&
-      (!model || item.model.toLowerCase() === model)
+      (!model || String(JSON.parse(item.metadataJson).requestedModel ?? item.model).toLowerCase() === model)
     ));
 
     const cancelled: GpuWorkItem[] = [];

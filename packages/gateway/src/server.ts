@@ -12,8 +12,10 @@ import {
   redactForStatus,
   resolveGatewayConfig,
   ensureDir,
+  isLoopbackHost,
 } from '@local-model-gateway/core';
 import { registerOpenAiRoutes } from './openai-routes.js';
+import { registerAdminRoutes } from './admin-routes.js';
 import { registerFastMcpResponseHandling } from './fastmcp-response.js';
 import { Scheduler } from '@local-model-gateway/core';
 import { registerTools } from './tools/index.js';
@@ -111,6 +113,7 @@ export function discoveryManifest(
   const runtimeModels = gpuCoordinator.listRuntimeModels().map((runtime) => ({
     id: runtime.alias,
     kind: 'managed_runtime',
+    runtime_alias: runtime.runtimeAlias,
     state: runtime.state,
     upstream_model: runtime.upstreamModel,
     health_url: runtime.healthUrl,
@@ -141,6 +144,8 @@ export function discoveryManifest(
     dashboard_url: urls.dashboard,
     default_model: activeSettings.defaultModel,
     auth_required: Boolean(config.authToken),
+    ...(isLoopbackHost(config.host) && config.managedRuntimes.some((runtime) => runtime.ollamaCreateModels?.length)
+      ? { setup_endpoints: { ollama_create: '/admin/runtimes/{owner}/ollama/create' } } : {}),
     models: [...loraModels, ...runtimeModels, ...externalModels,
       ...gpuCoordinator.listEmbeddingModels().map((model) => ({
         id: model.alias, kind: 'managed_embedding', runtime_alias: model.runtimeAlias,
@@ -253,6 +258,7 @@ export async function startGateway(): Promise<void> {
   registerFastMcpResponseHandling(app);
 
   registerDashboardRoute(app, Boolean(config.authToken));
+  if (isLoopbackHost(config.host)) registerAdminRoutes(app, gpuCoordinator);
 
   registerOpenAiRoutes(
     app,

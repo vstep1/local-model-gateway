@@ -68,6 +68,28 @@ function config(): GatewayConfig {
 }
 
 describe('discovery manifest', () => {
+  it('exposes chat aliases with their owner and inherited client metadata', () => {
+    const cfg = config();
+    cfg.managedRuntimes[0].chatModels = { alternate: 'installed-variant' };
+    cfg.managedRuntimes[0].supportsAudio = false;
+    const store = new GatewayStore(':memory:');
+    store.initSchema();
+    try {
+      const coordinator = new GpuCoordinator(cfg.managedRuntimes, store);
+      const registry = new ModelRegistry(store, cfg);
+      const upstreams = new OpenAiUpstreamPool([]);
+      const manifest = discoveryManifest(cfg, store.getRuntimeSettings(), registry, upstreams, coordinator);
+      const alias = (manifest.models as Array<Record<string, unknown>>).find((model) => model.id === 'alternate');
+      assert.equal(alias?.runtime_alias, 'qwen3-32b');
+      assert.equal(alias?.upstream_model, 'installed-variant');
+      assert.equal(alias?.context_window, 131072);
+      assert.equal(alias?.supports_audio, false);
+      assert.deepEqual(openAiModelAliases(registry, upstreams, coordinator), ['alternate', 'qwen3-32b']);
+    } finally {
+      store.close();
+    }
+  });
+
   it('returns protocol endpoints and runtime metadata', () => {
     const cfg = config();
     const store = new GatewayStore(':memory:');

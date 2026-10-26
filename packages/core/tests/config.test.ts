@@ -202,6 +202,54 @@ describe('gateway config', () => {
     }
   });
 
+  it('parses chat aliases and prevents unmanaged routing from bypassing their owner', async () => {
+    await withEnv({
+      LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ owner: runtimeConfig({
+        chat_models: { alternate: 'installed-model:variant' },
+      }), pending: runtimeConfig({ enabled: false, chat_models: { unfinished: 'missing-model' } }) }),
+      LOCAL_MODEL_GATEWAY_OPENAI_UPSTREAMS: JSON.stringify([
+        { base_url: 'https://example.org/v1', models: ['alternate'] },
+      ]),
+    }, () => {
+      const config = resolveGatewayConfig();
+      assert.deepEqual(config.managedRuntimes[0].chatModels, { alternate: 'installed-model:variant' });
+      assert.equal(config.managedRuntimes.length, 1);
+      assert.equal(config.openAiUpstreams.length, 0);
+    });
+  });
+
+  it('rejects invalid and ambiguous chat aliases before services are started', async () => {
+    for (const chat_models of [{ alternate: '' }, { ' ': 'model' }, { alternate: { model: 'model' } }]) {
+      await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ owner: runtimeConfig({ chat_models }) }) },
+        () => assert.throws(() => resolveGatewayConfig(), /Invalid chat model mapping/));
+    }
+    for (const runtimes of [
+      { owner: runtimeConfig({ chat_models: { OWNER: 'model' } }) },
+      { owner: runtimeConfig({ chat_models: { encoder: 'model' }, embedding_models: { encoder: 'encoder' } }) },
+      { owner: runtimeConfig({ chat_models: { alternate: 'model' } }), other: runtimeConfig({ chatModels: { ALTERNATE: 'model2' } }) },
+    ]) {
+      await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify(runtimes) },
+        () => assert.throws(() => resolveGatewayConfig(), /Chat model alias is already configured/));
+    }
+  });
+
+  it('allows only explicit serialized loopback Ollama import owners', async () => {
+    await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ owner: runtimeConfig({
+      ollama_create_models: ['pending-model:variant'], max_concurrency: 1,
+    }) }) }, () => {
+      const config = resolveGatewayConfig();
+      assert.deepEqual(config.managedRuntimes[0].ollamaCreateModels, ['pending-model:variant']);
+    });
+    for (const extra of [
+      { ollama_create_models: 'pending-model' }, { ollama_create_models: ['invalid model'] },
+      { ollama_create_models: ['pending-model'], max_concurrency: 2 },
+      { ollama_create_models: ['pending-model'], base_url: 'https://example.org/v1' },
+    ]) {
+      await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ owner: runtimeConfig(extra) }) },
+        () => assert.throws(() => resolveGatewayConfig(), /Invalid|loopback|serialized|max_concurrency/));
+    }
+  });
+
   it('refuses non-loopback binds without auth', async () => {
     await withEnv({ LOCAL_MODEL_GATEWAY_HOST: '0.0.0.0' }, () => {
       assert.throws(

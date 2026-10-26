@@ -193,6 +193,10 @@ export interface ManagedRuntimeConfig {
   /** Additional endpoints owned by the same service lifecycle and GPU lease. */
   healthUrls?: string[];
   embeddingModels?: Record<string, string | { model: string; baseUrl: string }>;
+  /** Additional chat aliases served by the same engine and scheduler lease. */
+  chatModels?: Record<string, string>;
+  /** Setup-only allowlist; these names are not advertised as runnable models. */
+  ollamaCreateModels?: string[];
   alias: string;
   baseUrl: string;
   contextNotes: string | null;
