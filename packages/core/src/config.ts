@@ -186,6 +186,23 @@ function isLoopbackUrl(value: string): boolean {
   }
 }
 
+function managedEndpointUrl(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`Invalid ${field}: expected a loopback HTTP(S) URL`);
+  }
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new Error(`Invalid ${field}: expected a loopback HTTP(S) URL`);
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !isLoopbackHost(url.hostname)
+      || url.username || url.password || url.hash) {
+    throw new Error(`Invalid ${field}: expected a loopback HTTP(S) URL without credentials or fragment`);
+  }
+  return value.trim();
+}
+
 function validateOpenAiUpstreams(
   upstreams: OpenAiUpstreamConfig[],
   managedRuntimes: ManagedRuntimeConfig[],
@@ -262,6 +279,9 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
       const healthUrl = String(record.healthUrl ?? record.health_url ?? '').trim();
       const serviceScriptRaw = String(record.serviceScript ?? record.service_script ?? '').trim();
       if (!baseUrl || !healthUrl || !serviceScriptRaw) return null;
+      const extraHealthUrls = record.healthUrls ?? record.health_urls ?? [];
+      if (!Array.isArray(extraHealthUrls)) throw new Error(`Invalid health_urls for runtime ${alias}: expected a list`);
+      const healthUrls = extraHealthUrls.map((url) => managedEndpointUrl(url, `health endpoint for ${alias}`));
 
       return {
         alias,
@@ -270,14 +290,19 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
           ? String(record.contextNotes ?? record.context_notes)
           : null,
         embeddingModels: Object.fromEntries(Object.entries(asRecord(record.embeddingModels ?? record.embedding_models)).map(([name, value]) => {
-          if (!name.trim() || typeof value !== 'string' || !value.trim()) {
+          if (!name.trim()) throw new Error(`Invalid embedding model mapping for runtime ${alias}`);
+          if (typeof value === 'string' && value.trim()) return [name.trim(), value.trim()];
+          const mapping = asRecord(value);
+          if (typeof mapping.model !== 'string' || !mapping.model.trim()) {
             throw new Error(`Invalid embedding model mapping for runtime ${alias}`);
           }
-          return [name.trim(), value.trim()];
+          return [name.trim(), { model: mapping.model.trim(),
+            baseUrl: managedEndpointUrl(mapping.baseUrl ?? mapping.base_url, `embedding endpoint for ${alias}/${name}`) }];
         })),
         contextWindow: asNullableNumber(record.contextWindow ?? record.context_window),
         enabled: asBoolean(record.enabled, true),
         healthUrl,
+        healthUrls,
         idleTtlMs: asNumber(record.idleTtlMs ?? record.idle_ttl_ms, 600_000),
         loadProgressPath: record.loadProgressPath || record.load_progress_path
           ? resolveMaybeRelative(String(record.loadProgressPath ?? record.load_progress_path), configDir)

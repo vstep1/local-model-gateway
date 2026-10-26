@@ -170,6 +170,38 @@ describe('gateway config', () => {
     );
   });
 
+  it('keeps scalar embeddings and validates grouped loopback endpoints', async () => {
+    await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({
+      owner: runtimeConfig({ health_urls: ['http://[::1]:18002/health'], embedding_models: {
+        baseline: 'old-encoder', native: { model: 'bf16-encoder', base_url: 'http://127.0.0.1:18002/v1' },
+      } }),
+    }) }, () => {
+      const owner = resolveGatewayConfig().managedRuntimes[0];
+      assert.deepEqual(owner.healthUrls, ['http://[::1]:18002/health']);
+      assert.deepEqual(owner.embeddingModels, { baseline: 'old-encoder', native: {
+        model: 'bf16-encoder', baseUrl: 'http://127.0.0.1:18002/v1',
+      } });
+    });
+  });
+
+  it('rejects invalid or remote embedding and grouped-health endpoints at config load', async () => {
+    for (const url of ['https://example.com/v1', 'file:///tmp/model', 'http://user:secret@localhost/v1',
+      'not a URL', 'http://localhost/v1#fragment']) {
+      for (const extra of [
+        { embedding_models: { encoder: { model: 'encoder', base_url: url } } },
+        { health_urls: [url] },
+      ]) {
+        await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ owner: runtimeConfig(extra) }) },
+          () => assert.throws(() => resolveGatewayConfig(), /loopback HTTP/));
+      }
+    }
+    for (const extra of [{ health_urls: 'http://localhost/health' },
+      { embedding_models: { encoder: { base_url: 'http://localhost/v1' } } }]) {
+      await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ owner: runtimeConfig(extra) }) },
+        () => assert.throws(() => resolveGatewayConfig(), /Invalid/));
+    }
+  });
+
   it('refuses non-loopback binds without auth', async () => {
     await withEnv({ LOCAL_MODEL_GATEWAY_HOST: '0.0.0.0' }, () => {
       assert.throws(

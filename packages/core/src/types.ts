@@ -190,7 +190,9 @@ export interface OpenAiUpstreamConfig {
 }
 
 export interface ManagedRuntimeConfig {
-  embeddingModels?: Record<string, string>;
+  /** Additional endpoints owned by the same service lifecycle and GPU lease. */
+  healthUrls?: string[];
+  embeddingModels?: Record<string, string | { model: string; baseUrl: string }>;
   alias: string;
   baseUrl: string;
   contextNotes: string | null;

@@ -320,10 +320,12 @@ export class GpuCoordinator {
     return Boolean(model && this.runtimes.has(model.toLowerCase()));
   }
 
-  listEmbeddingModels(): Array<{ alias: string; runtimeAlias: string; upstreamModel: string; state: ManagedRuntimeState }> {
+  listEmbeddingModels(): Array<{ alias: string; runtimeAlias: string; upstreamModel: string; baseUrl?: string; state: ManagedRuntimeState }> {
     return Array.from(this.runtimes.values()).flatMap((runtime) =>
-      Object.entries(runtime.config.embeddingModels ?? {}).map(([alias, upstreamModel]) => ({
-        alias, runtimeAlias: runtime.config.alias, upstreamModel, state: runtime.state,
+      Object.entries(runtime.config.embeddingModels ?? {}).map(([alias, mapping]) => ({
+        alias, runtimeAlias: runtime.config.alias, state: runtime.state,
+        upstreamModel: typeof mapping === 'string' ? mapping : mapping.model,
+        ...(typeof mapping === 'string' ? {} : { baseUrl: mapping.baseUrl }),
       })));
   }
 
@@ -337,7 +339,7 @@ export class GpuCoordinator {
     const mapping = this.listEmbeddingModels().find((item) => item.alias === model);
     if (!mapping) return makeProxyError(404, `No managed embeddings model configured: ${model}`);
     return this.proxyRuntime('/embeddings', body, mapping.runtimeAlias, source, priority,
-      maxQueueWaitMs, signal, mapping.upstreamModel, model, avoidRuntimeSwitch);
+      maxQueueWaitMs, signal, mapping.upstreamModel, model, avoidRuntimeSwitch, mapping.baseUrl);
   }
 
   listModels(): string[] {
@@ -652,6 +654,7 @@ export class GpuCoordinator {
     upstreamModel?: string,
     requestedModel = model,
     avoidRuntimeSwitch = false,
+    upstreamBaseUrl?: string,
   ): Promise<Response> {
     let lease: GpuLease;
     try {
@@ -674,6 +677,7 @@ export class GpuCoordinator {
     try {
       const upstream = this.runtimeToUpstream(lease.runtime!);
       if (upstreamModel) upstream.upstreamModel = upstreamModel;
+      if (upstreamBaseUrl) upstream.baseUrl = upstreamBaseUrl;
       const requestBody = path === '/embeddings' ? body : mergeStopSequences(body, lease.runtime!.stopSequences);
       const telemetry = this.proxyTelemetryCallbacks(lease.workItemId);
       this.updateTelemetry(lease.workItemId, {
@@ -957,7 +961,7 @@ export class GpuCoordinator {
       if (runtime.activeRequests > 0) {
         throw new Error(`Cannot unload active runtime: ${runtime.config.alias}`);
       }
-      if (runtime.state !== 'loaded' && !await this.isHealthy(runtime.config)) {
+      if (runtime.state !== 'loaded' && !await this.isHealthy(runtime.config, 'any')) {
         if (runtime.state !== 'failed') runtime.state = 'unloaded';
         if (runtime.state === 'unloaded') {
           runtime.loadPhase = null;
@@ -972,13 +976,15 @@ export class GpuCoordinator {
       if (avoidRuntimeSwitch) {
         throw new GpuAdmissionError(`Background embedding deferred: runtime ${runtime.config.alias} is resident`, 409);
       }
-      await this.stopRuntime(runtime);
+      if (!await this.stopRuntime(runtime)) {
+        throw new GpuAdmissionError(runtime.lastError ?? `Runtime ${runtime.config.alias} did not stop`, 503);
+      }
     }
   }
 
-  private async stopRuntime(runtime: RuntimeState, force = false): Promise<void> {
+  private async stopRuntime(runtime: RuntimeState, force = false): Promise<boolean> {
     this.clearIdleTimer(runtime);
-    if (runtime.activeRequests > 0 && !force) return;
+    if (runtime.activeRequests > 0 && !force) return false;
 
     runtime.state = 'unloading';
     runtime.loadPhase = 'unloading';
@@ -991,6 +997,7 @@ export class GpuCoordinator {
       runtime.lastError = null;
       runtime.loadPhase = null;
       this.recordRuntimeTimeline('runtime_unload_succeeded', runtime, 'Unload succeeded');
+      return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       runtime.state = 'failed';
@@ -999,6 +1006,7 @@ export class GpuCoordinator {
       this.recordRuntimeTimeline('runtime_unload_failed', runtime, 'Unload failed', {
         errorText: truncateMessage(message),
       });
+      return false;
     }
   }
 
@@ -1027,7 +1035,9 @@ export class GpuCoordinator {
       if (signal?.aborted) {
         throw new GpuAdmissionError('Client cancelled request', 499);
       }
-      const healthy = await this.isHealthy(runtime);
+      // A group is ready only when all endpoints answer, and stopped only
+      // when none answer. One dead companion must not hide another resident.
+      const healthy = await this.isHealthy(runtime, expectedHealthy ? 'all' : 'any');
       if (healthy === expectedHealthy) return;
       await sleep(1000);
     }
@@ -1039,10 +1049,16 @@ export class GpuCoordinator {
     );
   }
 
-  private async isHealthy(runtime: ManagedRuntimeConfig): Promise<boolean> {
-    if (this.hooks.isHealthy) {
-      return this.hooks.isHealthy(runtime);
-    }
+  private async isHealthy(runtime: ManagedRuntimeConfig, mode: 'all' | 'any' = 'all'): Promise<boolean> {
+    const urls = [...new Set([runtime.healthUrl, ...(runtime.healthUrls ?? [])])];
+    const results = await Promise.all(urls.map((healthUrl) => this.endpointIsHealthy(
+      healthUrl === runtime.healthUrl ? runtime : { ...runtime, healthUrl },
+    )));
+    return mode === 'all' ? results.every(Boolean) : results.some(Boolean);
+  }
+
+  private async endpointIsHealthy(runtime: ManagedRuntimeConfig): Promise<boolean> {
+    if (this.hooks.isHealthy) return this.hooks.isHealthy(runtime);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2000);

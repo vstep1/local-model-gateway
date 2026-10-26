@@ -1307,6 +1307,165 @@ describe('gpu coordinator', () => {
     }
   });
 
+  it('treats a healthy companion in a partial runtime group as resident for background work', async () => {
+    const store = createStore();
+    const commands: string[] = [];
+    const companion = 'http://127.0.0.1:18002/health';
+    const coordinator = new GpuCoordinator([
+      { ...runtime('partial-owner', 'http://127.0.0.1:18001/v1'), healthUrls: [companion] },
+      { ...runtime('encoder-owner', 'http://127.0.0.1:18003/v1'), embeddingModels: { encoder: 'encoder' } },
+    ], store, {
+      isHealthy: async (config) => config.healthUrl === companion,
+      runServiceCommand: async (config, args) => { commands.push(`${config.alias}:${args[0]}`); },
+    });
+    try {
+      await coordinator.refreshRuntimeHealth();
+      const response = await coordinator.proxyEmbeddings(
+        { model: 'encoder', input: ['water'] }, 'encoder', 'openai', 0, 1000, undefined, true,
+      );
+      assert.equal(response.status, 409);
+      assert.match((await response.json()).error.message, /runtime partial-owner is resident/);
+      assert.deepEqual(commands, []);
+      assert.equal(store.countPendingGpuWorkItems(), 0);
+    } finally { store.close(); }
+  });
+
+  it('routes a same-owner embedding to its companion while retaining the single GPU lease', async () => {
+    const chat = await startFakeOpenAiServer('chat');
+    const encoder = await startFakeOpenAiServer('encoder');
+    const store = createStore();
+    const { commands, hooks } = createHooks(['owner']);
+    const coordinator = new GpuCoordinator([{ ...runtime('owner', chat.baseUrl),
+      healthUrls: [`${encoder.baseUrl}/models`],
+      embeddingModels: { encoder: { model: 'bf16-upstream', baseUrl: encoder.baseUrl } },
+    }], store, hooks);
+    try {
+      const foreground = coordinator.proxyChatCompletions(
+        { model: 'owner', messages: [{ role: 'user', content: 'hello' }] }, 'owner', 'openai', 2, 2000,
+      );
+      await chat.waitForRequests(1);
+      const background = coordinator.proxyEmbeddings(
+        { model: 'encoder', input: ['water'] }, 'encoder', 'openai', 0, 2000, undefined, true,
+      );
+      await waitFor(() => store.listQueuedGpuWorkItems().length === 1);
+      assert.equal(encoder.requests.length, 0);
+      chat.releaseNext();
+      await (await foreground).json();
+      await encoder.waitForRequests(1);
+      assert.equal(encoder.requests[0].body.model, 'bf16-upstream');
+      assert.equal(chat.requests.length, 1);
+      const active = coordinator.status().active_work[0];
+      assert.equal(active.runtimeAlias, 'owner');
+      assert.equal(active.model, 'encoder');
+      assert.equal(store.getGpuWorkItemById(active.id)?.model, 'owner');
+      assert.deepEqual(commands, []);
+      encoder.releaseNext();
+      const result = await background;
+      assert.equal(result.status, 200);
+      await result.json();
+      assert.equal(store.countPendingGpuWorkItems(), 0);
+    } finally { store.close(); await chat.close(); await encoder.close(); }
+  });
+
+  it('starts an incomplete same-owner group and waits until every endpoint is ready', async () => {
+    const encoder = await startFakeOpenAiServer('encoder');
+    const store = createStore();
+    const commands: string[] = [];
+    const companion = `${encoder.baseUrl}/models`;
+    let companionReady = false;
+    let checkedAfterStart = false;
+    const coordinator = new GpuCoordinator([{ ...runtime('owner', 'http://127.0.0.1:18001/v1'),
+      loadTimeoutMs: 2500, healthUrls: [companion],
+      embeddingModels: { encoder: { model: 'bf16', baseUrl: encoder.baseUrl } },
+    }], store, {
+      isHealthy: async (config) => {
+        if (config.healthUrl !== companion) return true;
+        if (commands.length) checkedAfterStart = true;
+        return companionReady;
+      },
+      runServiceCommand: async (config, args) => { commands.push(`${config.alias}:${args[0]}`); },
+    });
+    try {
+      const response = coordinator.proxyEmbeddings({ model: 'encoder', input: ['water'] }, 'encoder', 'openai', 0, 3000, undefined, true);
+      await waitFor(() => checkedAfterStart);
+      assert.deepEqual(commands, ['owner:start']);
+      assert.equal(encoder.requests.length, 0);
+      companionReady = true;
+      await encoder.waitForRequests(1);
+      encoder.releaseNext();
+      const result = await response;
+      assert.equal(result.status, 200);
+      await result.json();
+    } finally { store.close(); await encoder.close(); }
+  });
+
+  it('waits for the last healthy group endpoint before starting another runtime', async () => {
+    const target = await startFakeOpenAiServer('target');
+    const store = createStore();
+    const companion = 'http://127.0.0.1:18002/health';
+    let primaryHealthy = true;
+    let companionHealthy = true;
+    let targetHealthy = false;
+    let checkedAfterStop = false;
+    const commands: string[] = [];
+    const coordinator = new GpuCoordinator([
+      { ...runtime('group', 'http://127.0.0.1:18001/v1'), healthUrls: [companion], stopTimeoutMs: 2500 },
+      runtime('target', target.baseUrl),
+    ], store, {
+      isHealthy: async (config) => {
+        if (config.alias === 'target') return targetHealthy;
+        if (config.healthUrl === companion) {
+          if (!primaryHealthy) checkedAfterStop = true;
+          return companionHealthy;
+        }
+        return primaryHealthy;
+      },
+      runServiceCommand: async (config, args) => {
+        commands.push(`${config.alias}:${args[0]}`);
+        if (config.alias === 'group' && args[0] === 'stop') primaryHealthy = false;
+        if (config.alias === 'target' && args[0] === 'start') targetHealthy = true;
+      },
+    });
+    try {
+      const response = coordinator.proxyChatCompletions(
+        { model: 'target', messages: [{ role: 'user', content: 'hello' }] }, 'target', 'openai', 2, 3000,
+      );
+      await waitFor(() => checkedAfterStop);
+      assert.deepEqual(commands, ['group:stop']);
+      assert.equal(target.requests.length, 0);
+      companionHealthy = false;
+      await target.waitForRequests(1);
+      assert.deepEqual(commands, ['group:stop', 'target:start']);
+      target.releaseNext();
+      const result = await response;
+      assert.equal(result.status, 200);
+      await result.json();
+    } finally { store.close(); await target.close(); }
+  });
+
+  it('does not start a new runtime when a companion survives a failed group stop', async () => {
+    const store = createStore();
+    const companion = 'http://127.0.0.1:18002/health';
+    const commands: string[] = [];
+    const coordinator = new GpuCoordinator([
+      { ...runtime('group', 'http://127.0.0.1:18001/v1'), healthUrls: [companion], stopTimeoutMs: 20 },
+      runtime('target', 'http://127.0.0.1:18003/v1'),
+    ], store, {
+      isHealthy: async (config) => config.healthUrl === companion,
+      runServiceCommand: async (config, args) => { commands.push(`${config.alias}:${args[0]}`); },
+    });
+    try {
+      const response = await coordinator.proxyChatCompletions(
+        { model: 'target', messages: [{ role: 'user', content: 'hello' }] }, 'target', 'openai', 2, 2000,
+      );
+      assert.equal(response.status, 503);
+      assert.match((await response.json()).error.message, /health did not become stopped/);
+      assert.deepEqual(commands, ['group:stop']);
+      assert.equal(coordinator.status().managed_runtimes.find((item) => item.alias === 'group')?.state, 'failed');
+      assert.equal(store.countPendingGpuWorkItems(), 0);
+    } finally { store.close(); }
+  });
+
   it('rechecks residency after higher-priority foreground work passes a queued embedding batch', async () => {
     const owner = await startFakeOpenAiServer('owner');
     const other = await startFakeOpenAiServer('other');
