@@ -45,7 +45,8 @@ managed engine. A separate engine still needs its own managed runtime entry.
 
 Two runtimes that fit in memory together can be paired with
 `can_stay_loaded_with`. Loading one no longer unloads the other, and both serve
-requests at the same time, each within its own `max_concurrency`:
+requests at the same time, each within its own `max_concurrency`. Requests
+waiting for one runtime do not hold up requests for its partner:
 
 ```yaml
 runtimes:

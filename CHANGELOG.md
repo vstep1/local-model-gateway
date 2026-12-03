@@ -67,6 +67,9 @@ verification status.
   `created_at` index, and finished work items older than `history_ttl_days` are
   deleted along with jobs and timeline events. This cleanup also runs when the
   gateway starts.
+- Fixed paired runtimes waiting behind each other. A request for one runtime of a
+  `can_stay_loaded_with` pair no longer waits in the queue while its partner is
+  busy and has its own requests queued.
 
 ### Security and maintenance
 

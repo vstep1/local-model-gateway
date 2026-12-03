@@ -1637,7 +1637,7 @@ export class GpuCoordinator {
       }
 
       if (runtime.activeRequests >= runtime.config.maxConcurrency) {
-        return null;
+        continue;
       }
 
       return item;
