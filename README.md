@@ -206,6 +206,7 @@ Default endpoints:
 | Status | `http://127.0.0.1:8787/status` |
 | Dashboard | `http://127.0.0.1:8787/dashboard` |
 | Discovery manifest | `http://127.0.0.1:8787/.well-known/local-model-gateway.json` |
+| Client guide | `http://127.0.0.1:8787/docs` |
 
 Smoke check:
 
@@ -222,6 +223,22 @@ Fresh configs do not enable heavyweight runtimes automatically. `qwen3-32b` and
 runtime service scripts that work on your machine.
 
 ## Protocols
+
+### Client Guide
+
+A running gateway serves its own client documentation as Markdown, generated
+from the live configuration:
+
+```text
+http://127.0.0.1:8787/docs
+```
+
+It lists the current addresses, models and their limits, a working request,
+queue options, error meanings, and the address to use from a container. The
+same text is the MCP resource `gateway://docs/client-guide`, and the discovery
+manifest links to it as `documentation_url`. Point a new local service or agent
+at this address instead of copying settings into it. Like the manifest, it is
+readable without a token and never contains one.
 
 ### OpenAI-Compatible
 

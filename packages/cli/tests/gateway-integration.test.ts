@@ -232,11 +232,27 @@ describe('gateway integration', () => {
       assert.equal(dashboard.status, 200);
       assert.match(await dashboard.text(), /Runtime Timeline/);
 
-      const discovery = await fetchJson<{ version: string; models: Array<{ id: string }> }>(
+      const discovery = await fetchJson<{ documentation_url: string; version: string; models: Array<{ id: string }> }>(
         `${baseUrl}/.well-known/local-model-gateway.json`,
       );
       assert.equal(discovery.version, packageJson.version);
+      assert.equal(discovery.documentation_url, `${baseUrl}/docs`);
       assert.equal(discovery.models.some((model) => model.id === 'quickstart-mock'), true);
+
+      const guide = await fetch(`${baseUrl}/docs`);
+      assert.equal(guide.status, 200);
+      assert.match(guide.headers.get('content-type') ?? '', /^text\/markdown/);
+      const guideText = await guide.text();
+      assert.match(guideText, /\| `quickstart-mock` \| chat \| 4096 \| 3072 \|/);
+
+      const unknownModel = await fetch(`${baseUrl}/v1/chat/completions`, {
+        body: JSON.stringify({ model: 'missing-model', messages: [{ role: 'user', content: 'hello' }] }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      });
+      assert.equal(unknownModel.status, 400);
+      const unknownModelBody = await unknownModel.json() as { error: { code: string } };
+      assert.equal(unknownModelBody.error.code, 'model_not_found');
 
       const slowRequest = fetch(`${baseUrl}/v1/chat/completions`, {
         body: JSON.stringify({
@@ -309,6 +325,10 @@ describe('gateway integration', () => {
         capabilities: {},
       });
       await mcpClient.connect(transport);
+
+      const guideResource = await mcpClient.readResource({ uri: 'gateway://docs/client-guide' });
+      assert.equal((guideResource.contents[0] as { text: string }).text, guideText);
+      assert.match(mcpClient.getInstructions() ?? '', /\/docs/);
 
       const runtimeStatus = toolJson(await mcpClient.callTool({
         name: 'runtime_status',

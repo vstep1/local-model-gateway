@@ -72,14 +72,19 @@ const audioSpeechSchema = z
   })
   .passthrough();
 
-function makeError(status: number, message: string, type = 'invalid_request_error'): Response {
+function makeError(
+  status: number,
+  message: string,
+  type = 'invalid_request_error',
+  code: string | null = null,
+): Response {
   return Response.json(
     {
       error: {
         message,
         type,
         param: null,
-        code: null,
+        code,
       },
     },
     { status },
@@ -361,6 +366,17 @@ export function registerOpenAiRoutes(
   upstreamPool?: OpenAiUpstreamPool,
   gpuCoordinator?: GpuCoordinator,
 ): void {
+  const unavailableTextModelError = (model: string): Response | null => (
+    getModelAliases().includes(model) && !gpuCoordinator?.hasEmbeddingModel(model)
+      ? null
+      : makeError(
+        400,
+        `No text model configured: ${model}. GET /v1/models lists the available models.`,
+        'invalid_request_error',
+        'model_not_found',
+      )
+  );
+
   app.get('/v1/models', async () => {
     const aliases = getModelAliases();
     const data = aliases.map((alias) => ({
@@ -455,6 +471,9 @@ export function registerOpenAiRoutes(
         c.req.raw.signal,
       );
     }
+
+    const modelError = unavailableTextModelError(requestedModel);
+    if (modelError) return modelError;
 
     const prompt = compilePromptFromMessages(parsed.messages as ChatMessage[]);
     const generationOverrides = generationOverridesFromOpenAi(parsed as Record<string, unknown>);
@@ -638,6 +657,9 @@ export function registerOpenAiRoutes(
         c.req.raw.signal,
       );
     }
+
+    const modelError = unavailableTextModelError(requestedModel);
+    if (modelError) return modelError;
 
     const prompt = compilePromptFromMessages(messages);
     const generationOverrides = generationOverridesFromOpenAi(parsed as Record<string, unknown>);

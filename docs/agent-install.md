@@ -42,12 +42,13 @@ curl http://127.0.0.1:8787/health
 curl http://127.0.0.1:8787/status
 curl http://127.0.0.1:8787/v1/models
 curl http://127.0.0.1:8787/.well-known/local-model-gateway.json
+curl http://127.0.0.1:8787/docs
 open http://127.0.0.1:8787/dashboard
 ```
 
 If auth is configured, include the configured bearer token for protected JSON
-endpoints. `/health`, `/dashboard`, and the discovery manifest remain public on
-loopback.
+endpoints. `/health`, `/dashboard`, `/docs`, and the discovery manifest remain
+public on loopback.
 
 ## Doctor Contract
 

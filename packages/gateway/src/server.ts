@@ -21,6 +21,12 @@ import { Scheduler } from '@local-model-gateway/core';
 import { registerTools } from './tools/index.js';
 import type { ActiveRuntimeSettings, GatewayConfig } from '@local-model-gateway/core';
 import { registerDashboardRoute } from './dashboard.js';
+import {
+  CLIENT_GUIDE_PATH,
+  CLIENT_GUIDE_RESOURCE_URI,
+  clientGuide,
+  type DiscoveryManifest,
+} from './client-guide.js';
 
 type Semver = `${number}.${number}.${number}`;
 
@@ -71,6 +77,7 @@ export function cappedInteger(value: string | undefined, fallback: number, max: 
 function gatewayUrls(config: GatewayConfig): {
   base: string;
   dashboard: string;
+  documentation: string;
   mcp: string;
   openai: string;
   status: string;
@@ -79,6 +86,7 @@ function gatewayUrls(config: GatewayConfig): {
   return {
     base,
     dashboard: `${base}/dashboard`,
+    documentation: `${base}${CLIENT_GUIDE_PATH}`,
     mcp: `${base}/mcp`,
     openai: `${base}/v1`,
     status: `${base}/status`,
@@ -89,6 +97,7 @@ export function publicGatewayPath(pathname: string): boolean {
   return (
     pathname === '/health' ||
     pathname === '/dashboard' ||
+    pathname === CLIENT_GUIDE_PATH ||
     pathname === '/.well-known/local-model-gateway.json'
   );
 }
@@ -99,11 +108,11 @@ export function discoveryManifest(
   registry: ModelRegistry,
   upstreamPool: OpenAiUpstreamPool,
   gpuCoordinator: GpuCoordinator,
-): Record<string, unknown> {
+): DiscoveryManifest {
   const urls = gatewayUrls(config);
   const loraModels = registry.listModels(true).map((model) => ({
     id: model.alias,
-    kind: 'lora',
+    kind: 'lora' as const,
     supports_streaming: true,
     supports_reasoning: false,
     context_window: config.ctxSize,
@@ -112,7 +121,7 @@ export function discoveryManifest(
   }));
   const runtimeModels = gpuCoordinator.listRuntimeModels().map((runtime) => ({
     id: runtime.alias,
-    kind: 'managed_runtime',
+    kind: 'managed_runtime' as const,
     runtime_alias: runtime.runtimeAlias,
     state: runtime.state,
     upstream_model: runtime.upstreamModel,
@@ -127,7 +136,7 @@ export function discoveryManifest(
   }));
   const externalModels = upstreamPool.listModels().map((id) => ({
     id,
-    kind: 'external_upstream',
+    kind: 'external_upstream' as const,
     supports_streaming: true,
     supports_reasoning: null,
     context_window: null,
@@ -142,13 +151,14 @@ export function discoveryManifest(
     mcp_url: urls.mcp,
     status_url: urls.status,
     dashboard_url: urls.dashboard,
+    documentation_url: urls.documentation,
     default_model: activeSettings.defaultModel,
     auth_required: Boolean(config.authToken),
     ...(isLoopbackHost(config.host) && config.managedRuntimes.some((runtime) => runtime.ollamaCreateModels?.length)
       ? { setup_endpoints: { ollama_create: '/admin/runtimes/{owner}/ollama/create' } } : {}),
     models: [...loraModels, ...runtimeModels, ...externalModels,
       ...gpuCoordinator.listEmbeddingModels().map((model) => ({
-        id: model.alias, kind: 'managed_embedding', runtime_alias: model.runtimeAlias,
+        id: model.alias, kind: 'managed_embedding' as const, runtime_alias: model.runtimeAlias,
         upstream_model: model.upstreamModel, state: model.state, supports_embeddings: true,
         supports_streaming: false, supports_reasoning: false,
       })),
@@ -233,12 +243,25 @@ export async function startGateway(): Promise<void> {
       status: 200,
     },
     instructions:
-      'Local Model Gateway MCP server with shared local GPU runtime scheduling and OpenAI-compatible endpoints.',
+      'Local Model Gateway MCP server with shared local GPU runtime scheduling and OpenAI-compatible endpoints. ' +
+      `Read ${CLIENT_GUIDE_RESOURCE_URI} or ${gatewayUrls(config).documentation} before connecting a client.`,
     name: 'local-model-gateway',
     version: GATEWAY_VERSION,
   });
 
   registerTools(server, scheduler, store, registry, config, gpuCoordinator);
+
+  const currentManifest = () => (
+    discoveryManifest(config, activeSettings, registry, upstreamPool, gpuCoordinator)
+  );
+  const currentClientGuide = () => clientGuide(currentManifest(), activeSettings.maxQueueWaitMs);
+
+  server.addResource({
+    uri: CLIENT_GUIDE_RESOURCE_URI,
+    name: 'Local Model Gateway client guide',
+    mimeType: 'text/markdown',
+    load: async () => ({ text: currentClientGuide() }),
+  });
 
   const app = server.getApp();
   app.use('*', async (c, next) => {
@@ -269,9 +292,13 @@ export async function startGateway(): Promise<void> {
     gpuCoordinator,
   );
 
-  app.get('/.well-known/local-model-gateway.json', async (c) => c.json(
-    discoveryManifest(config, activeSettings, registry, upstreamPool, gpuCoordinator),
-  ));
+  app.get('/.well-known/local-model-gateway.json', async (c) => c.json(currentManifest()));
+
+  app.get(CLIENT_GUIDE_PATH, (c) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('Content-Type', 'text/markdown; charset=utf-8');
+    return c.body(currentClientGuide());
+  });
 
   app.get('/status', async (c) => {
     await gpuCoordinator.refreshRuntimeHealth();

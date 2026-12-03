@@ -90,6 +90,7 @@ Default endpoints:
 | Status | `http://127.0.0.1:8787/status` |
 | Dashboard | `http://127.0.0.1:8787/dashboard` |
 | Discovery manifest | `http://127.0.0.1:8787/.well-known/local-model-gateway.json` |
+| Client guide | `http://127.0.0.1:8787/docs` |
 
 ## Design Notes
 

@@ -17,6 +17,9 @@ verification status.
   model discovery, and the well-known manifest.
 - Added the experimental MiniMax Music 3 macOS/MPS runtime adapter and setup
   documentation.
+- Added a client guide generated from the running gateway, served at `GET /docs`
+  and as the MCP resource `gateway://docs/client-guide`, and linked from the
+  well-known manifest as `documentation_url`.
 - Added the managed-runtime setting `can_stay_loaded_with`. Paired runtimes stay
   loaded together and serve requests concurrently; `/status` lists them in
   `loaded_models`.
@@ -47,6 +50,9 @@ verification status.
 
 ### Fixed
 
+- Chat and Responses requests for an unknown or embeddings-only model now return
+  400 with code `model_not_found` immediately. They previously queued a job that
+  failed with 500, which clients retried.
 - Fixed managed proxy history that could record an HTTP or transport failure as
   successful work.
 - Fixed cancellation handling so a closed client request is recorded as

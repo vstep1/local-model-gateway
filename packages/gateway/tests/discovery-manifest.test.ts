@@ -9,7 +9,8 @@ import {
   type ActiveRuntimeSettings,
   type GatewayConfig,
 } from '@local-model-gateway/core';
-import { cappedInteger, discoveryManifest } from '../src/server.js';
+import { clientGuide } from '../src/client-guide.js';
+import { cappedInteger, discoveryManifest, publicGatewayPath } from '../src/server.js';
 import { openAiModelAliases } from '../src/server.js';
 
 function config(): GatewayConfig {
@@ -79,7 +80,7 @@ describe('discovery manifest', () => {
       const registry = new ModelRegistry(store, cfg);
       const upstreams = new OpenAiUpstreamPool([]);
       const manifest = discoveryManifest(cfg, store.getRuntimeSettings(), registry, upstreams, coordinator);
-      const alias = (manifest.models as Array<Record<string, unknown>>).find((model) => model.id === 'alternate');
+      const alias = manifest.models.find((model) => model.id === 'alternate');
       assert.equal(alias?.runtime_alias, 'qwen3-32b');
       assert.equal(alias?.upstream_model, 'installed-variant');
       assert.equal(alias?.context_window, 131072);
@@ -114,12 +115,59 @@ describe('discovery manifest', () => {
     assert.equal(manifest.openai_base_url, 'http://127.0.0.1:8787/v1');
     assert.equal(manifest.mcp_url, 'http://127.0.0.1:8787/mcp');
     assert.equal(manifest.dashboard_url, 'http://127.0.0.1:8787/dashboard');
+    assert.equal(manifest.documentation_url, 'http://127.0.0.1:8787/docs');
     const packageJson = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
     assert.equal(manifest.version, packageJson.version);
-    const models = manifest.models as Array<Record<string, unknown>>;
+    const models = manifest.models;
     assert.equal(models.some((model) => model.id === 'qwen3-32b'), true);
     assert.equal(models.find((model) => model.id === 'qwen3-32b')?.recommended_prompt_budget, 98304);
     assert.equal(models.find((model) => model.id === 'qwen3-32b')?.supports_audio, true);
+  });
+});
+
+describe('client guide', () => {
+  function guideFor(cfg: GatewayConfig): string {
+    const store = new GatewayStore(':memory:');
+    store.initSchema();
+    try {
+      const manifest = discoveryManifest(
+        cfg,
+        { ...store.getRuntimeSettings(), defaultModel: cfg.defaultModel },
+        new ModelRegistry(store, cfg),
+        new OpenAiUpstreamPool([]),
+        new GpuCoordinator(cfg.managedRuntimes, store),
+      );
+      return clientGuide(manifest, cfg.maxQueueWaitMs);
+    } finally {
+      store.close();
+    }
+  }
+
+  it('lists live addresses, model limits and a runnable chat example', () => {
+    const cfg = { ...config(), defaultModel: 'qwen3-32b', port: 18787 };
+    cfg.managedRuntimes[0].embeddingModels = { 'embedding-alias': 'embedding-upstream' };
+    const guide = guideFor(cfg);
+
+    assert.match(guide, /http:\/\/127\.0\.0\.1:18787\/v1/);
+    assert.match(guide, /http:\/\/host\.docker\.internal:18787\/v1/);
+    assert.match(guide, /\| `qwen3-32b` \| chat, audio \| 131072 \| 98304 \| 1 \| yes \| no \|/);
+    assert.match(guide, /\| `embedding-alias` \| embeddings \|/);
+    assert.match(guide, /- `qwen3-32b`: test runtime/);
+    assert.match(guide, /"model":"qwen3-32b"/);
+    assert.match(guide, /Default `300000`/);
+    assert.doesNotMatch(guide, /Authorization/);
+  });
+
+  it('explains authentication without including the configured token', () => {
+    const guide = guideFor({ ...config(), authToken: 'sk-demo' });
+
+    assert.match(guide, /Authorization: Bearer <token>/);
+    assert.doesNotMatch(guide, /sk-demo/);
+  });
+
+  it('is readable without a token while protected routes are not', () => {
+    assert.equal(publicGatewayPath('/docs'), true);
+    assert.equal(publicGatewayPath('/v1/models'), false);
   });
 });
 

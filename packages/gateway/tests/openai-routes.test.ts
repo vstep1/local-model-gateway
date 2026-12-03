@@ -197,6 +197,31 @@ describe('openai-compatible routes', () => {
     }
   });
 
+  it('refuses unknown text models without queueing a job', async () => {
+    const harness = await createOpenAiApp();
+    const post = (url: string, body: unknown) => harness.app.request(url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      for (const stream of [false, true]) {
+        for (const response of [
+          await post('/v1/chat/completions', {
+            messages: [{ role: 'user', content: 'hello' }], model: 'missing-model', stream,
+          }),
+          await post('/v1/responses', { input: 'hello', model: 'missing-model', stream }),
+        ]) {
+          assert.equal(response.status, 400);
+          const { error } = await response.json();
+          assert.equal(error.code, 'model_not_found');
+          assert.match(error.message, /missing-model/);
+        }
+      }
+      assert.deepEqual(harness.scheduler.listJobs(10), []);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it('handles chat completions non-stream response', async () => {
     const harness = await createOpenAiApp();
     try {
@@ -1111,6 +1136,9 @@ describe('managed embeddings', () => {
     });
     try {
       assert.equal((await post('/v1/embeddings', { model: 'unknown', input: 'water' })).status, 404);
+      const embeddingChat = await post('/v1/chat/completions', { model: 'embeddinggemma-2', messages: [{ role: 'user', content: 'hello' }] });
+      assert.equal(embeddingChat.status, 400);
+      assert.equal((await embeddingChat.json()).error.code, 'model_not_found');
       assert.equal((await post('/v1/embeddings', { model: 'embeddinggemma-2', input: [] })).status, 400);
       assert.equal(received.length, 0);
       const result = await post('/v1/embeddings', { model: 'embeddinggemma-2', input: ['water', 'shelter'], dimensions: 2, priority: 0, max_queue_wait_ms: 1000, avoid_runtime_switch: true });
