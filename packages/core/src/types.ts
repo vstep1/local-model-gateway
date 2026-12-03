@@ -197,6 +197,7 @@ export interface ManagedRuntimeConfig {
   chatModels?: Record<string, string>;
   /** Setup-only allowlist; these names are not advertised as runnable models. */
   ollamaCreateModels?: string[];
+  canStayLoadedWith?: string[];
   alias: string;
   baseUrl: string;
   contextNotes: string | null;

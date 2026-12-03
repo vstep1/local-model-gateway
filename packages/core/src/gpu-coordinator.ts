@@ -436,6 +436,7 @@ export class GpuCoordinator {
     active_work: GpuQueueStatusItem[];
     gpu_queue: GpuQueueStatusItem[];
     loaded_model: string | null;
+    loaded_models: string[];
     loading_model: string | null;
     managed_runtimes: ManagedRuntimeStatus[];
     recent_work: GpuQueueStatusItem[];
@@ -496,6 +497,9 @@ export class GpuCoordinator {
       active_work: activeWork,
       gpu_queue: queue,
       loaded_model: this.loadedRuntimeModel(),
+      loaded_models: Array.from(this.runtimes.values())
+        .filter((runtime) => runtime.state === 'loaded')
+        .map((runtime) => runtime.config.alias),
       loading_model: this.loadingRuntimeModel(),
       managed_runtimes: runtimes,
       recent_work: recentWork,
@@ -968,7 +972,7 @@ export class GpuCoordinator {
     }
 
     if (await this.isHealthy(runtime.config)) {
-      await this.unloadLoadedRuntime(runtime.config.alias, avoidRuntimeSwitch);
+      await this.unloadLoadedRuntime(runtime, avoidRuntimeSwitch);
       runtime.state = 'loaded';
       runtime.lastError = null;
       runtime.lastLoadError = null;
@@ -979,7 +983,7 @@ export class GpuCoordinator {
       return runtime;
     }
 
-    await this.unloadLoadedRuntime(runtime.config.alias, avoidRuntimeSwitch);
+    await this.unloadLoadedRuntime(runtime, avoidRuntimeSwitch);
 
     if (signal?.aborted) {
       throw new GpuAdmissionError('Client cancelled request', 499);
@@ -1025,9 +1029,15 @@ export class GpuCoordinator {
     }
   }
 
-  private async unloadLoadedRuntime(exceptAlias?: string, avoidRuntimeSwitch = false): Promise<void> {
+  private canStayLoadedTogether(a: RuntimeState, b: RuntimeState): boolean {
+    const lists = (from: RuntimeState, to: RuntimeState) => (from.config.canStayLoadedWith ?? [])
+      .some((alias) => alias.toLowerCase() === to.config.alias.toLowerCase());
+    return lists(a, b) || lists(b, a);
+  }
+
+  private async unloadLoadedRuntime(target?: RuntimeState, avoidRuntimeSwitch = false): Promise<void> {
     for (const runtime of this.runtimes.values()) {
-      if (exceptAlias && runtime.config.alias.toLowerCase() === exceptAlias.toLowerCase()) continue;
+      if (target && (runtime === target || this.canStayLoadedTogether(runtime, target))) continue;
       if (runtime.activeRequests > 0) {
         throw new Error(`Cannot unload active runtime: ${runtime.config.alias}`);
       }
@@ -1085,7 +1095,14 @@ export class GpuCoordinator {
     if (runtime.activeRequests > 0 || runtime.state !== 'loaded') return;
 
     runtime.idleTimer = setTimeout(() => {
-      if (runtime.activeRequests > 0 || this.store.countPendingGpuWorkItems() > 0) {
+      const pendingWorkDecidesResidency = [
+        ...this.store.listQueuedGpuWorkItems(),
+        ...this.store.listRunningGpuWorkItems(),
+      ].some((item) => {
+        const owner = item.kind === 'runtime' ? this.runtimes.get(item.model.toLowerCase()) : undefined;
+        return !owner || owner === runtime || !this.canStayLoadedTogether(owner, runtime);
+      });
+      if (runtime.activeRequests > 0 || pendingWorkDecidesResidency) {
         this.pump();
         return;
       }
@@ -1595,15 +1612,6 @@ export class GpuCoordinator {
     return null;
   }
 
-  private activeRuntimeModel(): string | null {
-    for (const runtime of this.runtimes.values()) {
-      if (runtime.activeRequests > 0) {
-        return runtime.config.alias;
-      }
-    }
-    return null;
-  }
-
   private takeNextAdmissibleQueued(): GpuWorkItem | null {
     const queued = this.store.listQueuedGpuWorkItems();
     for (const item of queued) {
@@ -1614,8 +1622,8 @@ export class GpuCoordinator {
         continue;
       }
 
-      const activeModel = this.activeRuntimeModel();
-      if (!activeModel) {
+      const busy = Array.from(this.runtimes.values()).filter((runtime) => runtime.activeRequests > 0);
+      if (!busy.length) {
         return item;
       }
 
@@ -1623,11 +1631,11 @@ export class GpuCoordinator {
         return null;
       }
 
-      if (item.model.toLowerCase() !== activeModel.toLowerCase()) {
+      const runtime = this.getRuntime(item.model);
+      if (busy.some((other) => other !== runtime && !this.canStayLoadedTogether(other, runtime))) {
         return null;
       }
 
-      const runtime = this.getRuntime(activeModel);
       if (runtime.activeRequests >= runtime.config.maxConcurrency) {
         return null;
       }

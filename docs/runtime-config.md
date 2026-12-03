@@ -43,6 +43,25 @@ limit model residency to the host's available memory. Mapping changes require
 an idle gateway restart; they do not require restarting an already healthy
 managed engine. A separate engine still needs its own managed runtime entry.
 
+Two runtimes that fit in memory together can be paired with
+`can_stay_loaded_with`. Loading one no longer unloads the other, and both serve
+requests at the same time, each within its own `max_concurrency`:
+
+```yaml
+runtimes:
+  primary-model:
+    can_stay_loaded_with: [secondary-model]
+  secondary-model:
+    # Existing settings...
+```
+
+Listing the pair on either runtime is enough. Every name must be another
+configured runtime alias. Loading a runtime still unloads every runtime it is not
+paired with, and one-shot work still unloads everything. Each paired runtime
+keeps its own idle timer. Pairing does not check memory: size caches and context
+so both runtimes fit with headroom. `/status` reports every resident runtime in
+`loaded_models`; `loaded_model` remains the first of them.
+
 Background setup checks can submit managed `/v1/chat/completions` or
 `/v1/responses` requests with `priority: 0` and `avoid_runtime_switch: true`.
 The coordinator rechecks residency when admitting the request, so a foreground

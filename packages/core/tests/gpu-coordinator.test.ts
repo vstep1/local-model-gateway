@@ -1164,6 +1164,95 @@ describe('gpu coordinator', () => {
     }
   });
 
+  it('keeps paired runtimes loaded and serving together while unpaired runtimes still swap', async () => {
+    const primary = await startFakeOpenAiServer('primary');
+    const secondary = await startFakeOpenAiServer('secondary');
+    const other = await startFakeOpenAiServer('other');
+    const store = createStore();
+    const { commands, hooks } = createHooks();
+    const coordinator = new GpuCoordinator(
+      [
+        { ...runtime('primary', primary.baseUrl), canStayLoadedWith: ['SECONDARY'] },
+        runtime('secondary', secondary.baseUrl),
+        runtime('other', other.baseUrl),
+      ],
+      store,
+      hooks,
+    );
+    const chat = (model: string) => coordinator.proxyChatCompletions(
+      { messages: [{ content: model, role: 'user' }], model }, model, 'openai', 2, 1000,
+    );
+
+    try {
+      const first = chat('primary');
+      await primary.waitForRequests(1);
+      const second = chat('secondary');
+      await secondary.waitForRequests(1);
+      assert.deepEqual(coordinator.status().loaded_models, ['primary', 'secondary']);
+
+      secondary.releaseNext('secondary-done');
+      primary.releaseNext('primary-done');
+      await (await first).text();
+      await (await second).text();
+
+      const third = chat('other');
+      await other.waitForRequests(1);
+      other.releaseNext('other-done');
+      await (await third).text();
+      assert.deepEqual(commands, [
+        'primary:start',
+        'secondary:start',
+        'primary:stop',
+        'secondary:stop',
+        'other:start',
+      ]);
+      assert.deepEqual(coordinator.status().loaded_models, ['other']);
+    } finally {
+      store.close();
+      await primary.close();
+      await secondary.close();
+      await other.close();
+    }
+  });
+
+  it('idle-unloads a paired runtime while its partner is still busy', async () => {
+    const primary = await startFakeOpenAiServer('primary');
+    const secondary = await startFakeOpenAiServer('secondary');
+    const store = createStore();
+    const { commands, hooks } = createHooks();
+    const coordinator = new GpuCoordinator(
+      [
+        { ...runtime('primary', primary.baseUrl), canStayLoadedWith: ['secondary'] },
+        { ...runtime('secondary', secondary.baseUrl), idleTtlMs: 20 },
+      ],
+      store,
+      hooks,
+    );
+    const chat = (model: string) => coordinator.proxyChatCompletions(
+      { messages: [{ content: model, role: 'user' }], model }, model, 'openai', 2, 1000,
+    );
+
+    try {
+      const first = chat('primary');
+      await primary.waitForRequests(1);
+      const second = chat('secondary');
+      await secondary.waitForRequests(1);
+      secondary.releaseNext('secondary-done');
+      await (await second).text();
+
+      await waitFor(() => commands.includes('secondary:stop'), 1000);
+      assert.deepEqual(coordinator.status().loaded_models, ['primary']);
+
+      primary.releaseNext('primary-done');
+      await (await first).text();
+      assert.deepEqual(commands, ['primary:start', 'secondary:start', 'secondary:stop']);
+    } finally {
+      store.close();
+      await primary.close();
+      await secondary.close();
+    }
+  });
+
   it('lets same-model URL and MCP requests share the loaded runtime without unload/reload', async () => {
     const qwen = await startFakeOpenAiServer('qwen');
     const store = createStore();

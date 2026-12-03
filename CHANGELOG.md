@@ -17,6 +17,9 @@ verification status.
   model discovery, and the well-known manifest.
 - Added the experimental MiniMax Music 3 macOS/MPS runtime adapter and setup
   documentation.
+- Added the managed-runtime setting `can_stay_loaded_with`. Paired runtimes stay
+  loaded together and serve requests concurrently; `/status` lists them in
+  `loaded_models`.
 
 ### Changed
 

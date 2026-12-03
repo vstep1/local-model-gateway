@@ -233,6 +233,25 @@ describe('gateway config', () => {
     }
   });
 
+  it('validates can_stay_loaded_with against configured runtime aliases', async () => {
+    await withEnv({
+      LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({
+        primary: runtimeConfig({ can_stay_loaded_with: ['secondary', 'pending'] }),
+        secondary: runtimeConfig(),
+        pending: runtimeConfig({ enabled: false }),
+      }),
+    }, () => {
+      const config = resolveGatewayConfig();
+      assert.deepEqual(config.managedRuntimes.find((item) => item.alias === 'primary')?.canStayLoadedWith,
+        ['secondary', 'pending']);
+    });
+    for (const can_stay_loaded_with of [['missing'], ['primary']]) {
+      await withEnv({
+        LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ primary: runtimeConfig({ can_stay_loaded_with }) }),
+      }, () => assert.throws(() => resolveGatewayConfig(), /Invalid can_stay_loaded_with entry for runtime primary/));
+    }
+  });
+
   it('allows only explicit serialized loopback Ollama import owners', async () => {
     await withEnv({ LOCAL_MODEL_GATEWAY_MANAGED_RUNTIMES: JSON.stringify({ owner: runtimeConfig({
       ollama_create_models: ['pending-model:variant'], max_concurrency: 1,

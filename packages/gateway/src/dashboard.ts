@@ -658,7 +658,7 @@ export function dashboardHtml(options: DashboardHtmlOptions): string {
           : 'progress unavailable'
         : 'idle';
       document.getElementById('summary').innerHTML = [
-        metric('Loaded model', status.loaded_model ?? 'none'),
+        metric('Loaded models', status.loaded_models?.length ? status.loaded_models.join(', ') : 'none'),
         metric('Loading model', status.loading_model ?? 'none', false, loadingProgress),
         metric('Active work', active, true),
         metric('Queued work', queue, true),

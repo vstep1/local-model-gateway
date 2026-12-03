@@ -272,7 +272,7 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
     }
   }
 
-  const runtimes = records
+  const configured = records
     .map((record): ManagedRuntimeConfig | null => {
       const alias = String(record.alias ?? record.model ?? '').trim();
       if (!alias) return null;
@@ -312,6 +312,7 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
             baseUrl: managedEndpointUrl(mapping.baseUrl ?? mapping.base_url, `embedding endpoint for ${alias}/${name}`) }];
         })),
         ollamaCreateModels,
+        canStayLoadedWith: asStringList(record.canStayLoadedWith ?? record.can_stay_loaded_with),
         chatModels: Object.fromEntries(Object.entries(asRecord(record.chatModels ?? record.chat_models)).map(([name, value]) => {
           if (!name.trim() || typeof value !== 'string' || !value.trim()) {
             throw new Error(`Invalid chat model mapping for runtime ${alias}`);
@@ -342,7 +343,16 @@ function parseManagedRuntimes(configFile: JsonRecord, timeoutMs: number, configD
         upstreamModel: String(record.upstreamModel ?? record.upstream_model ?? alias).trim(),
       };
     })
-    .filter((runtime): runtime is ManagedRuntimeConfig => Boolean(runtime && runtime.enabled));
+    .filter((runtime): runtime is ManagedRuntimeConfig => Boolean(runtime));
+  const configuredAliases = new Set(configured.map((runtime) => runtime.alias.toLowerCase()));
+  for (const runtime of configured) {
+    for (const name of runtime.canStayLoadedWith ?? []) {
+      if (name.toLowerCase() === runtime.alias.toLowerCase() || !configuredAliases.has(name.toLowerCase())) {
+        throw new Error(`Invalid can_stay_loaded_with entry for runtime ${runtime.alias}: ${name}`);
+      }
+    }
+  }
+  const runtimes = configured.filter((runtime) => runtime.enabled);
   const aliases = new Set(runtimes.flatMap((runtime) =>
     [runtime.alias, ...Object.keys(runtime.embeddingModels ?? {})].map((name) => name.toLowerCase())));
   for (const runtime of runtimes) {
