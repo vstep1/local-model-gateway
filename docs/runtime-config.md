@@ -2,6 +2,13 @@
 
 `local-model-gateway.config.yaml` is the source of truth for local runtime setup.
 
+Six gateway settings are copied into the gateway database on first start, and
+later starts read them from there: `default_model`, `max_queue`,
+`max_queue_wait_ms`, `history_ttl_days`, `model_source_dir` and
+`backend_timeout_ms` (`timeout_ms` in the config file). Once the database
+exists, editing these in the config file or environment has no effect. Change
+them with the MCP `update_config` tool, then restart the gateway.
+
 Managed runtimes are OpenAI-compatible local services controlled by a service
 script. Each runtime needs:
 
