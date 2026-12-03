@@ -265,6 +265,16 @@ export class GatewayStore {
           `);
         },
       },
+      {
+        id: 3,
+        name: 'index_gpu_work_items_created',
+        run: () => {
+          this.db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_gpu_work_created
+            ON gpu_work_items (created_at DESC);
+          `);
+        },
+      },
     ];
 
     const hasMigration = this.db
@@ -900,6 +910,14 @@ export class GatewayStore {
     const cutoff = new Date(Date.now() - ttlDays * 24 * 60 * 60 * 1000).toISOString();
     const placeholders = TERMINAL_STATES.map(() => '?').join(', ');
     const sql = `DELETE FROM jobs WHERE state IN (${placeholders}) AND finished_at IS NOT NULL AND finished_at < ?`;
+    const result = this.db.prepare(sql).run(...TERMINAL_STATES, cutoff);
+    return result.changes;
+  }
+
+  pruneFinishedGpuWorkItems(ttlDays: number): number {
+    const cutoff = new Date(Date.now() - ttlDays * 24 * 60 * 60 * 1000).toISOString();
+    const placeholders = TERMINAL_STATES.map(() => '?').join(', ');
+    const sql = `DELETE FROM gpu_work_items WHERE state IN (${placeholders}) AND finished_at IS NOT NULL AND finished_at < ?`;
     const result = this.db.prepare(sql).run(...TERMINAL_STATES, cutoff);
     return result.changes;
   }

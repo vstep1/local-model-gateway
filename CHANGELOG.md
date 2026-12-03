@@ -53,6 +53,11 @@ verification status.
   positive-step, or seed-range values before each generation.
 - Fixed MiniMax launchd plist generation to XML-escape paths and lint the
   temporary plist before replacing the existing service definition.
+- Fixed slow `/status` responses that stalled the gateway, including streamed
+  replies, while it read its full GPU work history. Work items now have a
+  `created_at` index, and finished work items older than `history_ttl_days` are
+  deleted along with jobs and timeline events. This cleanup also runs when the
+  gateway starts.
 
 ### Security and maintenance
 
@@ -71,6 +76,9 @@ verification status.
 - Updating files and running the doctor does not automatically restart the
   gateway or runtime. Restart services explicitly when the local installation
   is ready.
+- The first start after upgrading builds the work item index and deletes
+  finished work items older than `history_ttl_days`. With a large history this
+  can delay startup by several seconds.
 
 ## v0.4.0 - 2026-05-31
 

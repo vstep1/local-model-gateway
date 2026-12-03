@@ -417,4 +417,40 @@ describe('scheduler/store behavior', () => {
       await harness.cleanup();
     }
   });
+
+  it('prunes finished GPU work items past the history window when the scheduler starts', async () => {
+    const harness = await createHarness();
+    try {
+      const workItem = () => harness.store.createGpuWorkItem({
+        kind: 'runtime',
+        model: 'qwen3-32b',
+        priority: 1,
+        source: 'openai',
+      });
+      const expired = workItem();
+      const recent = workItem();
+      const running = workItem();
+      harness.store.finishGpuWorkItem(expired.id, 'succeeded');
+      harness.store.finishGpuWorkItem(recent.id, 'failed');
+      assert.ok(harness.store.startGpuWorkItem(running.id));
+      harness.store.db
+        .prepare("UPDATE gpu_work_items SET created_at='2000-01-01T00:00:00.000Z', finished_at='2000-01-01T00:00:01.000Z' WHERE id=?")
+        .run(expired.id);
+      harness.store.db
+        .prepare("UPDATE gpu_work_items SET created_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+        .run(running.id);
+
+      harness.scheduler.start();
+
+      assert.equal(harness.store.getGpuWorkItemById(expired.id), null);
+      assert.equal(harness.store.getGpuWorkItemById(recent.id)?.state, 'failed');
+      assert.equal(harness.store.getGpuWorkItemById(running.id)?.state, 'running');
+      assert.deepEqual(
+        harness.store.listGpuWorkItems(10).map((item) => item.id).sort(),
+        [recent.id, running.id].sort(),
+      );
+    } finally {
+      await harness.cleanup();
+    }
+  });
 });

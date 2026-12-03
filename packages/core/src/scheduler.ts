@@ -38,10 +38,8 @@ export class Scheduler extends EventEmitter {
   start(): void {
     if (this.tickHandle) return;
 
-    this.pruneHandle = setInterval(() => {
-      this.store.pruneFinishedJobs(this.settings.historyTtlDays);
-      this.store.pruneRuntimeTimelineEvents(this.settings.historyTtlDays);
-    }, 60 * 60 * 1000);
+    this.pruneHistory();
+    this.pruneHandle = setInterval(() => this.pruneHistory(), 60 * 60 * 1000);
 
     if (this.gpuCoordinator) {
       return;
@@ -52,6 +50,12 @@ export class Scheduler extends EventEmitter {
     }, this.tickMs);
 
     void this.tick();
+  }
+
+  private pruneHistory(): void {
+    this.store.pruneFinishedJobs(this.settings.historyTtlDays);
+    this.store.pruneFinishedGpuWorkItems(this.settings.historyTtlDays);
+    this.store.pruneRuntimeTimelineEvents(this.settings.historyTtlDays);
   }
 
   async stop(): Promise<void> {
